@@ -22,7 +22,7 @@ python generate.py '晴天的天空通常是什么颜色？只回答两个字。
 
 ## Splash 推理改动
 
-`splash.patch` 是基于下方固定提交的基础改动，包括权重加载、专家、注意力、Metal 算子、模型安装和服务选项。`mixed-prefill/` 与 `decode-profile/` 包含稳定版实际编译的增量 C++ 实现、Metal 源码和草稿词表。`build_splash.py` 将这些源文件链接为独立的文本推理引擎。
+`splash.patch` 是基于下方固定提交的基础改动，包括权重加载、专家、注意力、Metal 算子、模型安装和服务选项。`mixed-prefill/` 与 `decode-profile/` 包含稳定版实际编译的增量 C++ 实现、Metal 源码和草稿词表。`build_splash.py` 构建支持文本和图片输入的本地推理引擎。
 
 在安装了 Xcode 和 Metal Toolchain 的 Apple 芯片 Mac 上构建（macOS 26.4+）。先用固定的上游源码生成基础 Metal 库，再构建定制引擎：
 
@@ -42,7 +42,45 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 ./serve_splash.sh ./draft
 ```
 
-OpenAI 兼容接口地址为 `http://127.0.0.1:8000/v1`，模型名为 `local/Qwen4-35B-A3B-Hybrid-MLX`。
+服务从合并权重加载视觉编码器，DFlash2 负责投机解码。默认上下文为 40K，Metal 内存预算由 Splash 自动计算，每张图按比例缩放至最多 1,048,576 像素。已有完整合并权重的机器可以直接复用，在运行启动脚本前设置 `QWEN4_MODEL=/合并权重的绝对路径` 并导出该变量。设置 `PORT` 可更换默认端口 8000。
+
+服务启动后，在另一个终端运行 `curl -fsS http://127.0.0.1:8000/v1/models`。模型 `local/Qwen4-35B-A3B-Hybrid-MLX` 应返回 `"vision": true`，且 `input_modalities` 包含 `"text"` 和 `"image"`。
+
+### 在 Pi CLI 中读图
+
+将下面的 `local-qwen4` 条目合并到 `~/.pi/agent/models.json` 的 `providers` 中。已有这个模型时，在它的 `input` 数组添加 `"image"` 即可。端口应与启动服务时的 `PORT` 一致。
+
+```json
+{
+  "providers": {
+    "local-qwen4": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "models": [{
+        "id": "local/Qwen4-35B-A3B-Hybrid-MLX",
+        "name": "Qwen4 35B-A3B Hybrid MLX",
+        "input": ["text", "image"],
+        "reasoning": true,
+        "contextWindow": 40960,
+        "maxTokens": 32768,
+        "compat": {
+          "supportsDeveloperRole": false,
+          "supportsReasoningEffort": true,
+          "thinkingFormat": "openai",
+          "maxTokensField": "max_tokens"
+        }
+      }]
+    }
+  }
+}
+```
+
+在包含图片的目录执行以下命令，将 `photo.jpg` 换成实际文件名。Pi 自带的 `read` 工具会把图片传给模型。已打开的 Pi 会话可通过 `/model` 重新选择该模型。
+
+```sh
+pi --provider local-qwen4 --model local/Qwen4-35B-A3B-Hybrid-MLX -p '用 read 打开 photo.jpg，描述图中最显眼的物体。'
+```
 
 ## 实验性原生 MTP
 
