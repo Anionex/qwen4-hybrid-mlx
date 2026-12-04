@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+cache/
+weights/
+splash-subset/
+splash-data/
+native-mtp/build/
+*.o
+*.npz
+draft/
+*.dylib

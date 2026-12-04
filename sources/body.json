@@ -1,0 +1,122 @@
+[
+  {
+    "Path": ".gitattributes",
+    "Revision": "b852e1360e798771f93aa79ed0702ffe7f05680f",
+    "Sha256": "247a3cfc672484dd40bdf07af0f83ee7a4457e9a995dadb47eedc36c630103b6",
+    "Size": 2075
+  },
+  {
+    "Path": "README.md",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "bc89afa8c863d84718a8026a4745672b6664032b284848a3b0c975c9f5d0e211",
+    "Size": 18566
+  },
+  {
+    "Path": "chat_template.jinja",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+    "Size": 11373
+  },
+  {
+    "Path": "config.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "c078683743a6c1cfcc6809acb3002a6f08271c9b2f8e8ce5d5c48445f7789a7d",
+    "Size": 150674
+  },
+  {
+    "Path": "configuration.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "7f5e4dab8f262b1731914cb110764c86dbfc0459a136de7cc3ae4ae375edc828",
+    "Size": 76
+  },
+  {
+    "Path": "encoding_qwen4.py",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "87779bb0f88dae1a3be428138ca02ea7d4b827fcd41005f1c24a12eac927fd32",
+    "Size": 31642
+  },
+  {
+    "Path": "generation_config.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "Size": 201
+  },
+  {
+    "Path": "model-00001-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "cf6c22b52d72d2b0bc0b4841c8867782299fd7df58e68abbdb56b69f2fa35a69",
+    "Size": 5202985224
+  },
+  {
+    "Path": "model-00002-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "6f415bf1e63261e20f05988b28b4987b254a87c51b8b74e4dd933ca40016102e",
+    "Size": 5040107392
+  },
+  {
+    "Path": "model-00003-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "7c230f7f7d6ccf08db21c0f3af8481b59307333f69ab6cc1b5fa91e89624e30c",
+    "Size": 5237153920
+  },
+  {
+    "Path": "model-00004-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "3d07ed3b1ac04607bc652b00ffa6b9c900924a797243c2fb380e8cf1b234844d",
+    "Size": 5341626096
+  },
+  {
+    "Path": "model-00005-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "acd833808939f8f36e2709e22807bc6056565ec9cbe4c3d76b7c7b5f088c7891",
+    "Size": 5347121992
+  },
+  {
+    "Path": "model-00006-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "0792755278ef786b2852e7164da3a17cbd6a2719e2a3508c26613fc694e25131",
+    "Size": 5341626312
+  },
+  {
+    "Path": "model-00007-of-00007.safetensors",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "955c9751fe8c9f7d29748515edfa304864f273a2a88c4b8e9c09721bd8f93c53",
+    "Size": 2494664984
+  },
+  {
+    "Path": "model.safetensors.index.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "84ac5c59419c3226b1d8ca4552e7fcaa14e8c75c49f8d236351166acd090108f",
+    "Size": 220793
+  },
+  {
+    "Path": "processing_qwen4.py",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+    "Size": 31336
+  },
+  {
+    "Path": "qwen4_detector.py",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+    "Size": 7781
+  },
+  {
+    "Path": "tokenization_qwen4.py",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "e0c51e62841fe03a8b064d8057f0af17e8645c4329398ac40698d9778de65e70",
+    "Size": 14370
+  },
+  {
+    "Path": "tokenizer.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "56ca6598031f546fdcc96fe408ca07831404490b236b4b4c82c7e3e0f8bd8308",
+    "Size": 19989317
+  },
+  {
+    "Path": "tokenizer_config.json",
+    "Revision": "ee9b006da19f3f0eaffd12b23db856fe50c537e2",
+    "Sha256": "735c2ffaa43a7a16faa800778ed933b21f5166a046e3739910ad53dd116102fb",
+    "Size": 2679
+  }
+]

@@ -1,0 +1,2000 @@
+diff --git a/dev/tests/engine/draft_attention_metal_test.mm b/dev/tests/engine/draft_attention_metal_test.mm
+index 9234d97..fa8f3ad 100644
+--- a/dev/tests/engine/draft_attention_metal_test.mm
++++ b/dev/tests/engine/draft_attention_metal_test.mm
+@@ -58,8 +58,8 @@ MetalBuffer laneRowsBuffer(MetalBackend &backend, std::span<const LaneRows> lane
+ StepRows stepOf(std::span<const LaneRows> lanes) {
+   return {static_cast<uint32_t>(lanes.size()), static_cast<uint32_t>(rowsEnd(lanes)), mostRows(lanes)};
+ }
+-constexpr uint32_t kKvHeads = 8;
+-constexpr uint32_t kQueryHeadsPerKv = 4;
++constexpr uint32_t kKvHeads = SPLASH_DRAFT_KV_HEADS;
++constexpr uint32_t kQueryHeadsPerKv = SPLASH_DRAFT_QUERY_HEADS / kKvHeads;
+ constexpr uint32_t kHeadDim = 128;
+ constexpr uint32_t kWindow = 2048;
+ constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+@@ -113,21 +113,22 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
+ void referenceRows(const uint16_t *queries, const uint16_t *keys,
+                    const uint16_t *values, const uint16_t *queryKeys,
+                    const uint16_t *queryValues, uint32_t cacheLength,
+-                   std::vector<float> &output) {
++                   std::vector<float> &output, uint32_t groupRows = kGroupRows, bool causal = false) {
+   const uint32_t commonStart =
+       cacheLength >= kWindow - 1 ? cacheLength - (kWindow - 1) : 0;
+   const uint32_t oldCount = cacheLength - commonStart;
+   std::vector<double> scores(oldCount + kRows);
+   std::vector<double> accumulated(kHeadDim);
+-  for (uint32_t row = 0; row < kGroupRows; ++row) {
++  for (uint32_t row = 0; row < groupRows; ++row) {
+     const uint32_t proposal = row % kRows;
+     const uint32_t queryPosition = cacheLength + proposal;
+     const uint32_t rowStart =
+         queryPosition >= kWindow - 1 ? queryPosition - (kWindow - 1) : 0;
+     const uint32_t hiddenPrefix = rowStart - commonStart;
+     const uint16_t *query = queries + uint64_t{row} * kHeadDim;
++    const uint32_t attended = oldCount + (causal ? proposal + 1 : kRows);
+     double best = -INFINITY;
+-    for (uint32_t key = 0; key < oldCount + kRows; ++key) {
++    for (uint32_t key = 0; key < attended; ++key) {
+       double score = -INFINITY;
+       if (key >= oldCount) {
+         const uint32_t current = key - oldCount;
+@@ -151,7 +152,7 @@ void referenceRows(const uint16_t *queries, const uint16_t *keys,
+     }
+     double sum = 0.0;
+     std::fill(accumulated.begin(), accumulated.end(), 0.0);
+-    for (uint32_t key = 0; key < oldCount + kRows; ++key) {
++    for (uint32_t key = 0; key < attended; ++key) {
+       if (scores[key] == -INFINITY)
+         continue;
+       const double probability = std::exp(scores[key] - best);
+@@ -173,14 +174,17 @@ void referenceRows(const uint16_t *queries, const uint16_t *keys,
+ // Where the attention leaves row `row` of a KV head's 32 reference rows, its
+ // four query heads' eight proposal rows each, in its lane's rows: they are in
+ // [proposal row][query head][dim] order, the output projection's input.
+-constexpr uint64_t attentionOffset(uint32_t head, uint64_t row) {
+-  return (row % kRows * (kKvHeads * kQueryHeadsPerKv) + head * kQueryHeadsPerKv + row / kRows) * kHeadDim;
++constexpr uint64_t attentionOffset(uint32_t head, uint64_t row, uint32_t queryHeads = SPLASH_DRAFT_QUERY_HEADS,
++                                   uint32_t headsPerKv = kQueryHeadsPerKv) {
++  return (row % kRows * queryHeads + head * headsPerKv + row / kRows) * kHeadDim;
+ }
+ 
+ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+              const std::array<uint32_t, kLanes> &cacheLengths, uint32_t splits) {
++  const uint32_t headsPerKv = shape.queryHeads / shape.kvHeads;
++  const uint32_t groupRows = headsPerKv * kRows;
+   Random random(0x5eed0000ULL + cacheLengths[0]);
+-  const uint64_t ringElements = uint64_t{kKvHeads} * kWindow * kHeadDim;
++  const uint64_t ringElements = uint64_t{shape.kvHeads} * kWindow * kHeadDim;
+   // The grouped-queries tensor is sized by the plan so the split partials
+   // behind the query rows end exactly at the allocation under validation.
+   MetalBuffer queries = randomBfloat(
+@@ -203,15 +207,15 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+                   tailElements, uint16_t{0x7FC0});
+   }
+   MetalBuffer queryKeys = randomBfloat(
+-      backend, uint64_t{lanes} * kKvHeads * kRows * kHeadDim, random,
++      backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random,
+       "draft query keys");
+   MetalBuffer queryValues = randomBfloat(
+-      backend, uint64_t{lanes} * kKvHeads * kHeadDim * kRows, random,
++      backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random,
+       "draft query values");
+   std::vector<uint16_t> input(
+       static_cast<const uint16_t *>(queries.contents()),
+       static_cast<const uint16_t *>(queries.contents()) +
+-          uint64_t{lanes} * kRows * kAttention);
++          uint64_t{lanes} * kRows * shape.attentionSize);
+ 
+   CommandGraph graph;
+   DraftAttention::addDecode(graph,
+@@ -219,10 +223,10 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+       std::span(cacheLengths).first(lanes), DraftAttention::plan(shape, lanes, splits));
+   const auto dispatches = graph.dispatches();
+   require(dispatches.size() == 2 &&
+-              dispatches[0].threadgroups.x == kKvHeads &&
++              dispatches[0].threadgroups.x == shape.queryHeads / 4 &&
+               dispatches[0].threadgroups.y == lanes &&
+               dispatches[0].threadgroups.z == splits &&
+-              dispatches[1].threadgroups.x == kKvHeads &&
++              dispatches[1].threadgroups.x == shape.queryHeads / 4 &&
+               dispatches[1].threadgroups.y == lanes &&
+               dispatches[1].threadgroups.z == 1,
+           "draft attention core dispatch changed");
+@@ -240,14 +244,14 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+   require(mismatched.empty(), "mismatched cache lengths encoded a graph");
+ 
+   const auto *output = static_cast<const uint16_t *>(queries.contents());
+-  std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
++  std::vector<float> reference(uint64_t{groupRows} * kHeadDim);
+   for (uint32_t lane = 0; lane < lanes; ++lane) {
+     // Every head: the final one's ring is the one the NaN tile follows, and
+     // together the eight write every value of the lane's rows.
+-    for (uint32_t head = 0; head < kKvHeads; ++head) {
+-      const uint64_t laneOffset = uint64_t{lane} * kRows * kAttention;
++    for (uint32_t head = 0; head < shape.kvHeads; ++head) {
++      const uint64_t laneOffset = uint64_t{lane} * kRows * shape.attentionSize;
+       const uint64_t queryOffset =
+-          laneOffset + uint64_t{head} * kGroupRows * kHeadDim;
++          laneOffset + uint64_t{head} * groupRows * kHeadDim;
+       referenceRows(
+           input.data() + queryOffset,
+           static_cast<const uint16_t *>(keys[lane].contents()) +
+@@ -255,14 +259,14 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+           static_cast<const uint16_t *>(values[lane].contents()) +
+               uint64_t{head} * kWindow * kHeadDim,
+           static_cast<const uint16_t *>(queryKeys.contents()) +
+-              (uint64_t{lane} * kKvHeads + head) * kRows * kHeadDim,
++              (uint64_t{lane} * shape.kvHeads + head) * kRows * kHeadDim,
+           static_cast<const uint16_t *>(queryValues.contents()) +
+-              (uint64_t{lane} * kKvHeads + head) * kHeadDim * kRows,
+-          cacheLengths[lane], reference);
++              (uint64_t{lane} * shape.kvHeads + head) * kHeadDim * kRows,
++          cacheLengths[lane], reference, groupRows, shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS);
+       for (uint64_t index = 0; index < reference.size(); ++index) {
+         const uint64_t row = index / kHeadDim;
+         const uint64_t dim = index % kHeadDim;
+-        const float actual = bf16ToFloat(output[laneOffset + attentionOffset(head, row) + dim]);
++        const float actual = bf16ToFloat(output[laneOffset + attentionOffset(head, row, shape.queryHeads, headsPerKv) + dim]);
+         const float expected = reference[index];
+         if (!std::isfinite(actual) ||
+             std::fabs(actual - expected) >
+@@ -1103,8 +1107,13 @@ int main(int argc, char **argv) {
+   try {
+     if (argc != 2)
+       throw std::invalid_argument("usage: draft-attention METALLIB");
+-    planGeometry();
+     MetalBackend backend(argv[1]);
++    const DraftAttentionShape qwen4{2048, 512, 2560, 2048, 16, 2, 128};
++    for (const uint32_t splits : {1u, 4u}) {
++      runCase(backend, 1, qwen4, {0}, splits);
++      runCase(backend, 2, qwen4, {128, 2051}, splits);
++    }
++    planGeometry();
+     for (const auto shape : kShapes) {
+       bufferExtents(backend, shape);
+       for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+diff --git a/dev/tests/engine/gguf_moe_test.mm b/dev/tests/engine/gguf_moe_test.mm
+index 31f3cf7..6c78007 100644
+--- a/dev/tests/engine/gguf_moe_test.mm
++++ b/dev/tests/engine/gguf_moe_test.mm
+@@ -716,7 +716,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
+   for (ComputeDispatch dispatch : graph.dispatches()) {
+     dispatch.indirectThreadgroups = {};
+     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
+-    if (merged == std::string::npos) {
++    if (merged == std::string::npos || dispatch.pipelineName == "moe_expert_int8_af4g64_gate_up_quant") {
+       dispatches.push_back(std::move(dispatch));
+       continue;
+     }
+@@ -923,6 +923,36 @@ double int8ActivationError(const float *x, const float *w, uint32_t K) {
+   return error;
+ }
+ 
++// Recreate the two BF16 projections and the down-input quantization independently.
++// The fused pass retains only codes and scales, while the FP64 checks below also use the BF16 row.
++MetalBuffer checkFusedGateUp(MetalBackend &backend, const Model &model, const splash::ops::MoeScratch &scratch,
++                             const MoePlan &plan, const std::string &label) {
++  const auto &weights = model.weights;
++  const uint32_t routes = plan.rows() * kRoutes;
++  const std::string suffix(kShape.compiledRouting()->slicesSuffix);
++  MetalBuffer intermediate = zeros(backend, scratch.expertIntermediate.sizeBytes(), "gate-up-reference");
++  MetalBuffer codes = zeros(backend, gguf_prefill_int8_table_bytes(kIntermediate, routes), "gate-up-codes");
++  MetalBuffer scales = zeros(backend, gguf_prefill_int8_scale_bytes(kIntermediate, routes), "gate-up-scales");
++  CommandGraph reference;
++  for (bool up : {false, true}) {
++    const auto &p = up ? weights.up : weights.gate;
++    reference.add(std::string("moe_expert_int8_af4g64_") + (up ? "up" : "gate") + suffix,
++                  {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
++                   p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, intermediate,
++                   weights.slotTable, weights.expertScales},
++                  MoeInt8ExpertParams{kHidden, kIntermediate, kExperts, p.routed.formatId, p.shared.formatId,
++                                      weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes},
++                  {kIntermediate / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, {GGUF_PREFILL_INT8_THREADS, 1, 1});
++    reference.addresses(weights.chunks.planes());
++  }
++  splash::ops::addGgufPrefillInt8Quantize(reference, intermediate, codes, scales, kIntermediate, routes, routes);
++  static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
++  require(!std::memcmp(scratch.expertIntermediate.contents(), codes.contents(), codes.sizeBytes()) &&
++              !std::memcmp(scratch.inputCodes.contents(), scales.contents(), scales.sizeBytes()),
++          label + ": fused down-input codes or scales differ from the separate passes");
++  return intermediate;
++}
++
+ // One plan's run checked against the fp64 model, gate and up in one pass on the staged tiles or apart on the int8
+ // passes (each pass then inside the int8 rule's interval too); returns its output rows and the tile kinds of its
+ // routes.
+@@ -940,7 +970,12 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan
+   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+   const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+   const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+-  const auto *intermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
++  const bool fused = std::ranges::any_of(graph.dispatches(), [](const ComputeDispatch &d) {
++    return d.pipelineName == "moe_expert_int8_af4g64_gate_up_quant";
++  });
++  const MetalBuffer intermediateBuffer = fused ? checkFusedGateUp(backend, m, b.moe.scratch, plan, label)
++                                              : b.moe.scratch.expertIntermediate;
++  const auto *intermediate = static_cast<const __bf16 *>(intermediateBuffer.contents());
+   const auto *down = static_cast<const __bf16 *>(b.moe.scratch.expertOutput.contents());
+   const auto *output = static_cast<const __bf16 *>(b.moe.output.contents());
+   const uint32_t tiles = *static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents());
+@@ -954,7 +989,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan
+     const uint32_t *grid = nullptr;
+     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
+       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
+-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
++    require((dispatch.pipelineName.starts_with("moe_expert_gguf") ||
++             dispatch.pipelineName.starts_with("moe_expert_int8_")) == (grid != nullptr) &&
+                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
+                            dispatch.threadgroups.y == plan.maximumTiles())),
+             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
+@@ -964,7 +1000,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan
+     int8Passes += pass.starts_with("moe_expert_int8_");
+   }
+   const bool int8 = int8Passes != 0;
+-  require(int8 ? int8Passes == 3 && downPasses == 1 && gateUpPasses == 0 : gateUpPasses == 1 && downPasses == 1,
++  require(int8 ? int8Passes == (fused ? 2u : 3u) && downPasses == 1 && gateUpPasses == 0 : gateUpPasses == 1 && downPasses == 1,
+           label + (int8 ? ": the int8 passes are not gate, up and down" :
+                           ": gate and up do not run in one pass before down"));
+   for (uint32_t r = 0; r < rows; ++r) {
+@@ -1280,6 +1316,32 @@ void bufferExtents(MetalBackend &backend) {
+ // where the device's family runs the int8 prefill tile (ProjectionCalibration::prefillInt8: not Apple9, where the
+ // tile's int8 fragments do not compute these products); elsewhere every plan keeps the staged passes. The wide
+ // fixtures of gguf-moe-e512 and gguf-moe-sigmoid (experts of 640 and 512 on a hidden size of 256) run them too.
++// The host load has populated loadSlotTable when the deferred passes run.
++struct PreparedSlotLoad final : splash::ops::MoeExpertStream {
++  void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
++               const std::function<void()> &beside) const override { beside(); }
++};
++
++void checkStreamedInt8(MetalBackend &backend, const Model &model, Buffers &b,
++                       const MoePlan &plan, const std::vector<uint16_t> &expected) {
++  auto weights = model.weights;
++  const PreparedSlotLoad loaded;
++  weights.stream = &loaded;
++  weights.loadSlotTable = weights.slotTable;
++  // Some groups already have a slot and others must use the newly loaded slot.
++  const auto *original = static_cast<const uint32_t *>(weights.slotTable.contents());
++  std::vector<uint32_t> slots(original, original + kShape.experts);
++  for (uint32_t i = 0; i < slots.size(); i += 2) slots[i] = MOE_SLOT_ABSENT;
++  weights.slotTable = upload(backend, slots.data(), slots.size() * sizeof(uint32_t), "partially-resident");
++  allocate(backend, b, plan);
++  std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
++  CommandGraph graph;
++  splash::test::addMoeStep(graph, b.moe, weights, plan);
++  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
++  require(!std::memcmp(b.moe.output.contents(), expected.data(), expected.size() * sizeof(uint16_t)),
++          "streamed int8 results differ from the resident reference");
++}
++
+ int int8Experts(MetalBackend &backend) {
+   int failures = 0;
+   // The int8 passes are compiled for the SiLU routings' shared slices alone (moeInt8Experts).
+@@ -1330,6 +1392,7 @@ int int8Experts(MetalBackend &backend) {
+           ++failures;
+         }
+         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
++        if (config.int8Passes && rows == kMaximumRows) checkStreamedInt8(backend, m, b, plan, result.output);
+         if (widest.output.empty()) {
+           widest = result;
+           continue;
+diff --git a/dev/tests/engine/qwen4_kernels_test.mm b/dev/tests/engine/qwen4_kernels_test.mm
+index fb16500..1ff6c64 100644
+--- a/dev/tests/engine/qwen4_kernels_test.mm
++++ b/dev/tests/engine/qwen4_kernels_test.mm
+@@ -35,6 +35,7 @@
+ #include "metal/abi/BlockIndexer.h"
+ #include "metal/abi/KvExtent.h"
+ #include "metal/abi/HyperConnection.h"
++#include "metal/abi/Gguf.h"
+ #include "metal/abi/NgramEmbedding.h"
+ #include "ops/LaneRows.hpp"
+ 
+@@ -142,7 +143,12 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
+ 
+ // Flash-Next's mix: HYPER_CONNECTION_MAXIMUM_STREAMS streams of HYPER_CONNECTION_NORM_HIDDEN
+ // values, the hyper-connections' low rank of 320.
+-constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
++#ifdef SPLASH_QWEN4_DRAFT
++constexpr uint32_t kHidden = HYPER_CONNECTION_QWEN4_35B_HIDDEN, kRank = 256;
++#else
++constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kRank = 320;
++#endif
++constexpr uint32_t kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+ 
+ void hyperTest(MetalBackend &backend) {
+   std::mt19937 rng(7);
+@@ -242,9 +248,9 @@ void hyperTest(MetalBackend &backend) {
+ // The table variants (low and mix into a register-tile projection's Table16
+ // table): bit for bit the plain kernel's output followed by the projection's
+ // own decode_linear_gguf_prepare, over two lanes of eight rows.
+-void hyperTableTest(MetalBackend &backend) {
++void hyperTableTest(MetalBackend &backend, bool int8 = false, uint32_t prefillRows = 513) {
+   std::mt19937 rng(11);
+-  const uint32_t lanes = 2, rows = 8 * lanes, hidden = kHidden, streams = kStreams, rank = kRank,
++  const uint32_t lanes = 2, rows = int8 ? prefillRows : 8 * lanes, hidden = kHidden, streams = kStreams, rank = kRank,
+                  width = hidden * streams;
+   const ops::HyperShape shape{hidden, streams, rank};
+   const auto zeroed = [&](uint64_t bytes) {
+@@ -252,11 +258,19 @@ void hyperTableTest(MetalBackend &backend) {
+     std::memset(buffer.contents(), 0, bytes);
+     return buffer;
+   };
++  const auto layout = int8 ? ops::LinearInput::PrefillInt8 : ops::LinearInput::Table16;
++  const uint32_t stride = (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+   const auto table = [&](uint32_t k) {
++    if (int8) return ops::LinearScratch{zeroed(gguf_prefill_int8_table_bytes(k, stride)),
++                                        zeroed(gguf_prefill_int8_scale_bytes(k, stride)), {}, {}};
+     return ops::LinearScratch{zeroed(ops::tableBytes(k, rows)),
+                               zeroed(ops::tableSumsBytes(ops::LinearInput::Table16, k, rows)), {}, {}};
+   };
+   const auto prepare = [&](CommandGraph &graph, const MetalBuffer &input, const ops::LinearScratch &s, uint32_t k) {
++    if (int8) {
++      ops::addGgufPrefillInt8Quantize(graph, input, s.input, s.sums, k, rows, stride);
++      return;
++    }
+     splash::test::addReferencePreparation(graph, ops::LinearInput::Table16, input, s.input, s.sums, k, lanes);
+   };
+   const auto same = [](const MetalBuffer &a, const MetalBuffer &b) {
+@@ -281,7 +295,7 @@ void hyperTableTest(MetalBackend &backend) {
+   CommandGraph lows;
+   ops::HyperConnection::addLow(lows, lowPlain, shape, rows);
+   prepare(lows, lowPlain, lowRef, rank);
+-  ops::HyperConnection::addLow(lows, lowTable, shape, rows, lowGot, ops::LinearInput::Table16);
++  ops::HyperConnection::addLow(lows, lowTable, shape, rows, lowGot, layout);
+   run(backend, lows);
+   check(sameTables(lowRef, lowGot), "hyper low table: table and sums as the prepare's");
+   check(download<uint16_t>(lowTable, rows * rank) == low, "hyper low table: leaves its input as it was");
+@@ -292,7 +306,7 @@ void hyperTableTest(MetalBackend &backend) {
+   CommandGraph mix;
+   ops::HyperConnection::addMix(mix, normalized, gate, mixed, shape, rows);
+   prepare(mix, mixed, mixRef, hidden);
+-  ops::HyperConnection::addMix(mix, normalized, gate, mixedT, shape, rows, mixGot, ops::LinearInput::Table16);
++  ops::HyperConnection::addMix(mix, normalized, gate, mixedT, shape, rows, mixGot, layout);
+   run(backend, mix);
+   check(same(mixed, mixedT), "hyper mix table: output as the plain mix's");
+   check(sameTables(mixRef, mixGot), "hyper mix table: table and sums as the prepare's");
+@@ -370,6 +384,34 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
+   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's");
+ }
+ 
++void residualNormTest(MetalBackend &backend) {
++  std::mt19937 rng(7841);
++  const ops::HyperShape shape{HYPER_CONNECTION_QWEN4_35B_HIDDEN, 4, 256};
++  const NormWeights norm{upload(backend, randoms(rng, shape.width(), 1)), true};
++  const MetalBuffer inject = upload(backend, randoms(rng, shape.width() * shape.streams, 0.1f));
++  for (const uint32_t rows : {1u, 2u, 8u, 16u, 64u, 65u, 257u, 2048u}) {
++    const auto initial = randoms(rng, rows * shape.width(), 1);
++    const auto gains = randoms(rng, rows * shape.streams, 0.5f);
++    const auto branch = upload(backend, bf16s(randoms(rng, rows * shape.hidden, 1)));
++    std::array<std::array<MetalBuffer, 3>, 2> buffers;
++    for (uint32_t fused = 0; fused < 2; ++fused) {
++      auto &[streams, normalized, weights] = buffers[fused];
++      streams = upload(backend, initial);
++      normalized = scratch(backend, uint64_t{rows} * shape.width() * 2);
++      weights = upload(backend, gains);
++      CommandGraph graph;
++      if (!fused) ops::HyperConnection::addCombine(graph, streams, branch, weights, shape, rows);
++      ops::HyperConnection::addNorm(graph, streams, norm, inject, normalized, weights, shape, rows,
++                                    fused ? branch : MetalBuffer{});
++      run(backend, graph);
++    }
++    bool equal = true;
++    for (size_t i = 0; i < buffers[0].size(); ++i)
++      equal &= !std::memcmp(buffers[0][i].contents(), buffers[1][i].contents(), buffers[0][i].sizeBytes());
++    check(equal, "fused residual and norm bitwise at " + std::to_string(rows) + " rows");
++  }
++}
++
+ void pleTest(MetalBackend &backend) {
+   std::mt19937 rng(11);
+   const uint32_t rows = 7, hidden = 256, streams = 4, taps = 4, dilation = 3, width = hidden * streams;
+@@ -2242,9 +2284,11 @@ int main(int argc, const char *argv[]) {
+         // Uninstrumented: the norm's kernels alone, exact.
+         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
+         hyperNormKernelsTest(backend, true);
++        residualNormTest(backend);
+       } else {
+         hyperTest(backend);
+         hyperTableTest(backend);
++        hyperTableTest(backend, true);
+         hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+         pleTest(backend);
+         // A chain of four, a branch off row 1 and one off the anchor,
+diff --git a/dev/tests/install/test_families.py b/dev/tests/install/test_families.py
+index fb2cd53..7188a58 100644
+--- a/dev/tests/install/test_families.py
++++ b/dev/tests/install/test_families.py
+@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
+ # The options of `splash serve` the models of each family cannot use, as the
+ # engine's facts of its layout and the family's release give them.
+ UNUSABLE = {
++    "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
+     "Qwen3.8-27B": {"--expert-memory", "--ple-memory", "--sparse-kv-memory"},
+     "Qwen3.6-35B-A3B": {
+         "--ple-memory",
+@@ -61,6 +62,7 @@ UNUSABLE = {
+ # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
+ # window, 1048576 tokens, is served up to the most --max-context takes.
+ CONTEXT = {
++    "Qwen4-35B-A3B": (1048576, 1048576),
+     "Flint": (262144, 262144),
+     "Inkling-2-Mini": (1010000, 1010000),
+ }
+diff --git a/dev/tests/server/test_serve_options.py b/dev/tests/server/test_serve_options.py
+index 8452fab..158f75b 100644
+--- a/dev/tests/server/test_serve_options.py
++++ b/dev/tests/server/test_serve_options.py
+@@ -47,9 +47,10 @@ ACCEPTED_CONTEXTS = {
+     "1m": 1000000,
+     "1000000": 1000000,
+     "1010000": 1010000,
++    "1024K": 1048576,
+ }
+-# Past 1010000 tokens (987K is 1010688), or no count of tokens.
+-REFUSED_CONTEXTS = ("0", "-1", "1010001", "987K", "2M", "1.5M", "M", "bad")
++# Past the largest supported native context, or no count of tokens.
++REFUSED_CONTEXTS = ("0", "-1", "1048577", "1025K", "2M", "1.5M", "M", "bad")
+ # Every shared option: accepted arguments with the value they parse to, and
+ # refused arguments.
+ OPTIONS = {
+diff --git a/install/families.py b/install/families.py
+index 1deceba..a1a4cd7 100644
+--- a/install/families.py
++++ b/install/families.py
+@@ -87,6 +87,7 @@ class ModelFamily:
+ 
+ 
+ FAMILIES = (
++    ModelFamily("Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2", QWEN, QWEN_SAMPLING),
+     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
+     ModelFamily(
+         "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING
+diff --git a/install/models.py b/install/models.py
+index 09c5ab8..f4230c2 100644
+--- a/install/models.py
++++ b/install/models.py
+@@ -21,6 +21,7 @@ import argparse
+ import fcntl
+ import hashlib
+ import json
++import mmap
+ import os
+ import re
+ import signal
+@@ -195,9 +196,16 @@ def parse_draft_model(value: str) -> str:
+ 
+ def hash_file(path: Path, digest) -> str:
+     """The hex digest of path's content fed to digest, a hashlib object."""
+-    with path.open("rb") as file:
+-        while chunk := file.read(8 * 1024 * 1024):
+-            digest.update(chunk)
++    with path.open("rb", buffering=0) as file:
++        if sys.platform == "darwin" and os.fstat(file.fileno()).st_size >= 64 * 1024**2:
++            # Darwin bypasses the unified buffer cache on page-aligned reads.
++            fcntl.fcntl(file.fileno(), fcntl.F_NOCACHE, 1)
++            with mmap.mmap(-1, 8 * 1024**2) as aligned, memoryview(aligned) as block:
++                while count := file.readinto(block):
++                    digest.update(block[:count])
++        else:
++            while chunk := file.read(8 * 1024 * 1024):
++                digest.update(chunk)
+     return digest.hexdigest()
+ 
+ 
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index e7d91da..76e2423 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -333,6 +333,26 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
+     return library;
+ }
+ 
++#ifdef SPLASH_QWEN4_DRAFT
++// Local builds can compile the specialized kernel modules with the system
++// Metal compiler and use the matching release metallib for the other functions.
++NSDictionary<NSString *, id<MTLLibrary>> *loadQwen4Shaders(id<MTLDevice> device, const char *directory) {
++    NSMutableDictionary *functions = [NSMutableDictionary new];
++    for (NSString *name in @[@"hyper_connection.metal", @"moe_gate_up_quant.metal", @"draft_causal.metal", @"draft_context_causal.metal", @"sparse_attention.metal", @"attention_qkv.metal"]) {
++        NSString *file = [@(directory) stringByAppendingPathComponent:name];
++        NSError *error = nil;
++        NSString *source = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:&error];
++        if (!source) throw MetalBackendError(errorDescription(error));
++        MTLCompileOptions *opts = [MTLCompileOptions new];
++        opts.languageVersion = MTLLanguageVersion4_0;
++        id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
++        if (!lib) throw MetalBackendError(errorDescription(error));
++        for (NSString *function in lib.functionNames) functions[function] = lib;
++    }
++    return functions;
++}
++#endif
++
+ // The pipeline of function `name` of `source` at these function constants,
+ // and with `stagedExpertTiles` (an instrumented backend's,
+ // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
+@@ -1368,6 +1388,9 @@ struct MetalBackend::Impl {
+     // Allocations hold it weakly: they may outlive the backend.
+     std::shared_ptr<Residency> residency;
+     __strong id<MTLLibrary> library = nil;
++#ifdef SPLASH_QWEN4_DRAFT
++    __strong NSDictionary<NSString *, id<MTLLibrary>> *qwen4Shaders = nil;
++#endif
+     // Looked up for every dispatch when its command is prepared, which the
+     // GPU may be waiting for; a hit allocates nothing. Used only by the
+     // submitting thread.
+@@ -1485,7 +1508,14 @@ struct MetalBackend::Impl {
+                 @autoreleasepool {
+                     const auto started = AwakeClock::now();
+                     try {
+-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
++                        id<MTLLibrary> shader = library;
++#ifdef SPLASH_QWEN4_DRAFT
++                        if (qwen4Shaders) {
++                            NSString *key = checkedNSString(std::string(requested[index].name), "kernel name");
++                            shader = qwen4Shaders[key] ?: library;
++                        }
++#endif
++                        created[index].pipeline = createPipeline(device, shader, requested[index].name,
+                                                                  requested[index].constants, staged);
+                     } catch (...) {
+                         created[index].failure = std::current_exception();
+@@ -2456,6 +2486,10 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
+                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
+ 
+         impl_->library = loadLibrary(impl_->device, metallibPath);
++#ifdef SPLASH_QWEN4_DRAFT
++        if (const char *dir = std::getenv("SPLASH_QWEN4_SHADER_DIR"))
++            impl_->qwen4Shaders = loadQwen4Shaders(impl_->device, dir);
++#endif
+         impl_->hostStepLibraryPath =
+             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
+         // Ending residency dispatches a kernel built here, so no pipeline or
+diff --git a/runtime/metal/abi/DraftAttention.h b/runtime/metal/abi/DraftAttention.h
+index 45c04c2..7f7dc2a 100644
+--- a/runtime/metal/abi/DraftAttention.h
++++ b/runtime/metal/abi/DraftAttention.h
+@@ -8,13 +8,21 @@
+ #include <stdint.h>
+ #endif
+ 
+-// The draft attention the kernels are compiled for, the only one
+-// ops::DraftAttention accepts: 32 query heads over 8 KV heads of 128
+-// dimensions, so a q|k|v row holds 6144 values and an attention row 4096.
+-// The attention core runs a KV head's four query heads over the eight query
+-// rows together, as 32 attention rows.
++// Both DFlash2 variants tile four query heads at a time. Qwen4's causal
++// draft has two tiles per KV head. The original variant has one.
++#define SPLASH_QWEN4_DRAFT_QUERY_HEADS 16u
++#define SPLASH_QWEN4_DRAFT_KV_HEADS 2u
++#ifdef SPLASH_CAUSAL_DRAFT_KERNEL
++#define SPLASH_DRAFT_QUERY_HEADS SPLASH_QWEN4_DRAFT_QUERY_HEADS
++#define SPLASH_DRAFT_KV_HEADS SPLASH_QWEN4_DRAFT_KV_HEADS
++#define SPLASH_DRAFT_CAUSAL 1
++#else
+ #define SPLASH_DRAFT_QUERY_HEADS 32u
+ #define SPLASH_DRAFT_KV_HEADS 8u
++#define SPLASH_DRAFT_CAUSAL 0
++#endif
++// Four consecutive query heads per Metal tile. Adjacent tiles may share a KV head.
++#define SPLASH_DRAFT_ATTENTION_GROUPS (SPLASH_DRAFT_QUERY_HEADS / 4u)
+ #define SPLASH_DRAFT_HEAD_DIMENSION 128u
+ #define SPLASH_DRAFT_ATTENTION_WIDTH                                           \
+   (SPLASH_DRAFT_QUERY_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
+@@ -22,7 +30,7 @@
+   (SPLASH_DRAFT_ATTENTION_WIDTH +                                              \
+    2u * SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_HEAD_DIMENSION)
+ #define SPLASH_DRAFT_ATTENTION_ROWS                                            \
+-  (SPLASH_DRAFT_QUERY_HEADS / SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_QUERY_ROWS)
++  (4u * SPLASH_DRAFT_QUERY_ROWS)
+ 
+ // The dynamic convolutions of a draft layer (draft_conv), each run in two
+ // stages, before its attention or MLP and after it with the residual: a
+diff --git a/runtime/metal/abi/HyperConnection.h b/runtime/metal/abi/HyperConnection.h
+index b6db910..09469d5 100644
+--- a/runtime/metal/abi/HyperConnection.h
++++ b/runtime/metal/abi/HyperConnection.h
+@@ -24,6 +24,7 @@
+ // hyper_connection_norm_loaded, a threadgroup of HYPER_CONNECTION_ROW_THREADS
+ // per row, for the rest.
+ #define HYPER_CONNECTION_NORM_HIDDEN 2560u
++#define HYPER_CONNECTION_QWEN4_35B_HIDDEN 2048u
+ #define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)
+ #define HYPER_CONNECTION_NORM_QUARTER_ROWS 64u
+ 
+diff --git a/runtime/metal/kernels/common/draft_context_kv.h b/runtime/metal/kernels/common/draft_context_kv.h
+index 76c1c26..5f45bd1 100644
+--- a/runtime/metal/kernels/common/draft_context_kv.h
++++ b/runtime/metal/kernels/common/draft_context_kv.h
+@@ -7,7 +7,7 @@
+ // values (KWidth each), at `source`, and its RoPE rows. The keys are
+ // normalized and rotated into the ring slot of the position; the values are
+ // copied there.
+-inline void draft_context_kv_phase(
++static inline void draft_context_kv_phase(
+     device const bfloat *source, device const bfloat *k_norm,
+     device const float *rope_cos, device const float *rope_sin,
+     device bfloat *keys, device bfloat *values, uint position,
+diff --git a/runtime/metal/kernels/common/gguf_prefill_int8_tile.h b/runtime/metal/kernels/common/gguf_prefill_int8_tile.h
+index 964bd13..dbcdc0c 100644
+--- a/runtime/metal/kernels/common/gguf_prefill_int8_tile.h
++++ b/runtime/metal/kernels/common/gguf_prefill_int8_tile.h
+@@ -36,9 +36,9 @@ inline uint prefill_int8_fifth(uint b) {
+ // A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
+ // tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
+ // of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS).
+-template <uint F, GgufEpilogue Ep>
++template <uint F, GgufEpilogue Ep, bool localOutput = false, typename Output>
+ inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
+-                              device const uchar *w1, device const uchar *meta, device bfloat *output,
++                              device const uchar *w1, device const uchar *meta, Output output,
+                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
+                               ushort simd_group, float scale = 1.0f) {
+   using namespace mpp::tensor_ops;
+@@ -217,7 +217,8 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
+     for (int e = 0; e < kInt8Elements; ++e) {
+       const int m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
+       if (m >= M) continue;
+-      const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
++      const int column = (localOutput ? n_run % BN : n_run) + (e & 3) + 16 * (e >> 3);
++      const ulong o = ulong(m) * p.out_stride + p.out_offset + column;
+       output[o] = gguf_epilogue<Ep>(cf[i][e] * scale, aux, o);
+     }
+ }
+diff --git a/runtime/metal/kernels/decode/draft.metal b/runtime/metal/kernels/decode/draft.metal
+index 94caeb0..f3b3e59 100644
+--- a/runtime/metal/kernels/decode/draft.metal
++++ b/runtime/metal/kernels/decode/draft.metal
+@@ -42,7 +42,7 @@ inline void draft_conv_phase(device const bfloat *input,
+   output[element] = bfloat(value);
+ }
+ 
+-inline void draft_qkv_prepare_phase(
++static inline void draft_qkv_prepare_phase(
+     device const bfloat *proposal_qkv, device bfloat *queries,
+     device const bfloat *q_norm, device const bfloat *k_norm,
+     device const float *rope_cos, device const float *rope_sin,
+@@ -153,6 +153,7 @@ kernel void draft_context_kv_commit(
+ // of their positions in its context window, which stays current with its
+ // rings: the path's i-th, its i-th set bit, at the lane's start position plus
+ // i.
++#ifndef SPLASH_CAUSAL_DRAFT_KERNEL
+ kernel void draft_context_window_commit(
+     device const bfloat *context [[buffer(0)]], device uchar *window [[buffer(1)]],
+     device const uint *retained_rows [[buffer(2)]],
+@@ -174,6 +175,7 @@ kernel void draft_context_window_commit(
+   draft_context_store(context + (ulong(lane_rows[0].first) + ctz(path) - at.row) * params.width, window, params,
+                       at, lane);
+ }
++#endif
+ 
+ // One split of the attention of one KV head over the 32 query rows of one
+ // lane (four query heads x eight proposals). The live window occupies one or
+@@ -183,7 +185,7 @@ kernel void draft_context_window_commit(
+ // over its tiles, the last split adds the eight current rows, and the
+ // unnormalized fp32 accumulator with its row maxima and sums lands in
+ // `partial` for the fixed-order reduce.
+-inline void draft_attention_split_phase(
++static inline void draft_attention_split_phase(
+     device bfloat *queries, device bfloat *keys, device bfloat *values,
+     device bfloat *query_keys, device bfloat *query_values,
+     device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
+@@ -368,7 +370,7 @@ inline void draft_attention_split_phase(
+ 
+     for (ushort batch = 0; batch < M; batch += 8) {
+       ushort matrix_row = batch + simd_group;
+-      float score = lane < CurrentN
++      float score = lane < CurrentN && (!SPLASH_DRAFT_CAUSAL || lane <= matrix_row % Rows)
+                         ? current_raw_scores[matrix_row * CurrentN + lane] *
+                               0.08838834765f
+                         : -INFINITY;
+@@ -435,7 +437,7 @@ inline void draft_attention_split_phase(
+ // query heads' eight proposal rows; each goes to its place in the lane's
+ // [proposal row][query head][dim] rows, the output projection's input, which
+ // take the place of the grouped query rows the splits have read.
+-inline void draft_attention_reduce_phase(device const float *partials,
++static inline void draft_attention_reduce_phase(device const float *partials,
+                                          device bfloat *output, uint kv_head, uint splits,
+                                          uint thread_index) {
+   constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
+@@ -471,6 +473,7 @@ inline void draft_attention_reduce_phase(device const float *partials,
+     destination[i] = bfloat(accumulated[i] / total);
+ }
+ 
++#ifndef SPLASH_CAUSAL_DRAFT_KERNEL
+ kernel void draft_conv(device const bfloat *input [[buffer(0)]],
+                        device const bfloat *dynamic [[buffer(1)]],
+                        device const bfloat *base [[buffer(2)]],
+@@ -488,6 +491,7 @@ kernel void draft_conv(device const bfloat *input [[buffer(0)]],
+                    output + batch * Rows * hidden, params.finish != 0,
+                    params.hidden, group.x, thread_index);
+ }
++#endif
+ 
+ kernel void draft_attention_qkv(
+     device const bfloat *proposal_qkv [[buffer(0)]],
+@@ -549,20 +553,21 @@ kernel void draft_attention_bf16_split(
+   constexpr ulong Window = SPLASH_DRAFT_SLIDING_WINDOW;
+   constexpr ulong PartialFloats = AttentionM * HeadDim + 2 * AttentionM;
+   uint batch = group.y;
++  uint kvHead = group.x / (SPLASH_DRAFT_ATTENTION_GROUPS / KVHeads);
+   device bfloat *keys = SPLASH_LANE_BINDING(batch, keys0, keys1, keys2, keys3, keys4, keys5, keys6, keys7);
+   device bfloat *values = SPLASH_LANE_BINDING(batch, values0, values1, values2, values3, values4, values5, values6, values7);
+   device float *partials =
+       reinterpret_cast<device float *>(queries +
+                                        params.lanes * Rows * Attention) +
+-      ((batch * KVHeads + group.x) * params.splits + group.z) *
++      ((batch * SPLASH_DRAFT_ATTENTION_GROUPS + group.x) * params.splits + group.z) *
+           PartialFloats;
+   threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];
+   draft_attention_split_phase(
+       queries + batch * Rows * Attention + group.x * AttentionM * HeadDim,
+-      keys + group.x * Window * HeadDim, values + group.x * Window * HeadDim,
+-      query_keys + batch * KVHeads * Rows * HeadDim + group.x * Rows * HeadDim,
++      keys + kvHead * Window * HeadDim, values + kvHead * Window * HeadDim,
++      query_keys + batch * KVHeads * Rows * HeadDim + kvHead * Rows * HeadDim,
+       query_values + batch * KVHeads * HeadDim * Rows +
+-          group.x * Rows * HeadDim,
++          kvHead * Rows * HeadDim,
+       partials, params.value_stride, params.cache_length[batch], group.z, params.splits,
+       workspace, workspace + AttentionM * AttentionN,
+       workspace + AttentionM * AttentionN + AttentionM,
+@@ -575,7 +580,7 @@ kernel void draft_attention_bf16_reduce(
+     constant DraftAttentionBatchParams &params [[buffer(1)]],
+     uint2 group [[threadgroup_position_in_grid]],
+     uint thread_index [[thread_index_in_threadgroup]]) {
+-  constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, KVHeads = SPLASH_DRAFT_KV_HEADS;
++  constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS;
+   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
+   constexpr ulong Attention = SPLASH_DRAFT_ATTENTION_WIDTH;
+   constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
+@@ -584,7 +589,7 @@ kernel void draft_attention_bf16_reduce(
+   device const float *partials =
+       reinterpret_cast<device const float *>(queries +
+                                              params.lanes * Rows * Attention) +
+-      (batch * KVHeads + group.x) * params.splits *
++      (batch * SPLASH_DRAFT_ATTENTION_GROUPS + group.x) * params.splits *
+           PartialFloats;
+   draft_attention_reduce_phase(partials, queries + batch * Rows * Attention,
+                                group.x, params.splits, thread_index);
+diff --git a/runtime/metal/kernels/prefill/draft_context.metal b/runtime/metal/kernels/prefill/draft_context.metal
+index 8375d17..aed9bd5 100644
+--- a/runtime/metal/kernels/prefill/draft_context.metal
++++ b/runtime/metal/kernels/prefill/draft_context.metal
+@@ -30,6 +30,7 @@ prefill_draft_context_kv(device const bfloat *context_kv [[buffer(0)]],
+                          normalized);
+ }
+ 
++#ifndef SPLASH_CAUSAL_DRAFT_KERNEL
+ kernel void
+ prefill_draft_context_store(device const bfloat *context [[buffer(0)]],
+                             device uchar *window [[buffer(1)]],
+@@ -44,7 +45,9 @@ prefill_draft_context_store(device const bfloat *context [[buffer(0)]],
+   if (draft_context_group(params, threadgroup_index, simd_group, at))
+     draft_context_store(context, window, params, at, lane);
+ }
++#endif
+ 
++#ifndef SPLASH_CAUSAL_DRAFT_KERNEL
+ kernel void
+ prefill_draft_context_load(device const uchar *window [[buffer(0)]],
+                            device bfloat *context [[buffer(1)]],
+@@ -69,3 +72,4 @@ prefill_draft_context_load(device const uchar *window [[buffer(0)]],
+   values[0] = bfloat(fma(float(byte & 15), scale, minimum));
+   values[1] = bfloat(fma(float(byte >> 4), scale, minimum));
+ }
++#endif
+diff --git a/runtime/metal/kernels/prefill/gguf_prefill_int8.metal b/runtime/metal/kernels/prefill/gguf_prefill_int8.metal
+index a5602ac..239c492 100644
+--- a/runtime/metal/kernels/prefill/gguf_prefill_int8.metal
++++ b/runtime/metal/kernels/prefill/gguf_prefill_int8.metal
+@@ -25,19 +25,12 @@
+ #include "metal/abi/Gguf.h"
+ #include "metal/kernels/common/gguf_prefill_int8_tile.h"
+ #include "metal/kernels/common/gguf_tile.h"
+-#include "metal/kernels/common/int8_activations.h"
++#include "metal/kernels/common/prefill_int8_group.h"
+ 
+ #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+ #include <metal_stdlib>
+ using namespace metal;
+ 
+-// The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
+-// c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
+-inline uint prefill_int8_position(uint slot) {
+-  const uint c = slot >> 3, u = slot & 7;
+-  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
+-}
+-
+ // grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) quantizes group
+ // b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row by the int8-activation rule
+ // (kernels/common/int8_activations.h), lane l its inputs l and 32 + l, and stores the group's scale and the scale
+@@ -52,17 +45,7 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
+   if (g >= p.input_size / GGUF_PREFILL_INT8_GROUP || row >= p.rows) return;
+   const ulong at = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
+   const bfloat b0 = input[at + lane], b1 = input[at + 32 + lane];
+-  const float x0 = float(b0), x1 = float(b1);
+-  const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
+-  const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
+-  const uint position = prefill_int8_position(quant_slot(lane));
+-  codes[at + position] = char(q0);
+-  codes[at + 32 + position] = char(q1);
+-  const int sum = simd_sum(q0 + q1);
+-  const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
+-  if (lane != 0) return;
+-  ((device uint2 *)scales)[ulong(g) * p.storage_rows + row] =
+-      uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
++  write_prefill_int8_group(b0, b1, codes, scales, at, g, row, p.storage_rows, lane);
+ }
+ 
+ // The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:
+diff --git a/runtime/metal/kernels/shared/attention_qkv.metal b/runtime/metal/kernels/shared/attention_qkv.metal
+index 0b2c91a..6e26bb4 100644
+--- a/runtime/metal/kernels/shared/attention_qkv.metal
++++ b/runtime/metal/kernels/shared/attention_qkv.metal
+@@ -79,6 +79,7 @@ ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
+ ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
+ ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
+ ATTENTION_QKV_FORMATS(_kv2_g12_f32, 24, 2, 256, 32, true, float, true)
++ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
+ ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
+ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
+ // Four KV heads of 128 dimensions without an output gate, their whole heads
+diff --git a/runtime/metal/kernels/shared/hyper_connection.metal b/runtime/metal/kernels/shared/hyper_connection.metal
+index 85707c5..64dd52d 100644
+--- a/runtime/metal/kernels/shared/hyper_connection.metal
++++ b/runtime/metal/kernels/shared/hyper_connection.metal
+@@ -1,6 +1,7 @@
+ #include "metal/abi/HyperConnection.h"
+ #include "metal/abi/KernelABI.h"
+ #include "metal/kernels/common/activation.h"
++#include "metal/kernels/common/prefill_int8_group.h"
+ #include "metal/kernels/common/gguf_sgmatrix.h"
+ #include "metal/kernels/common/hyper_streams.h"
+ #include "metal/kernels/common/rms_inverse.h"
+@@ -37,22 +38,30 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
+ // table stores two bytes at a time into a lane's eight-row tiles from one
+ // core, which costs 1.5 to 5.2 us per mix more than the plain norm and that
+ // preparation.
+-constant constexpr uint kNormHidden = HYPER_CONNECTION_NORM_HIDDEN;
+-constant constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+-static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
+-
+ // Prefill's rows, and a mix that injects nothing: a threadgroup of
+ // kRowThreads threads per row; each thread holds its values of every stream.
+-inline void hyper_norm_loaded_row(device const float *streams, device const float *norm,
++template <uint kNormHidden, bool Combine = false, typename StreamPtr>
++inline void hyper_norm_loaded_row(StreamPtr streams, device const float *norm,
+                                   device const float *inject, device bfloat *normalized,
+                                   device float *weights, constant HyperConnectionParams &p, uint row, uint tid,
+-                                  uint lane, uint sg, threadgroup float *scratch) {
++                                  uint lane, uint sg, threadgroup float *scratch, device const bfloat *branch = nullptr) {
++  static_assert(kNormHidden % kRowThreads == 0, "whole values per thread and stream");
++  constexpr uint kNormValues = kNormHidden / kRowThreads;
+   if (row >= p.rows) return;
+   const uint width = kStreams * kNormHidden;
+-  device const float *x = streams + ulong(row) * width;
++  auto x = streams + ulong(row) * width;
+   float xs[kStreams][kNormValues];
+   for (uint s = 0; s < kStreams; ++s)
+-    for (uint i = 0; i < kNormValues; ++i) xs[s][i] = x[s * kNormHidden + tid + i * kRowThreads];
++    for (uint i = 0; i < kNormValues; ++i) {
++      const uint d = tid + i * kRowThreads;
++      const uint c = s * kNormHidden + d;
++      float value = x[c];
++      if constexpr (Combine) {
++        value += float(branch[ulong(row) * kNormHidden + d]) * weights[row * kStreams + s];
++        x[c] = value;
++      }
++      xs[s][i] = value;
++    }
+   float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+   for (uint s = 0; s < kStreams; ++s)
+     for (uint i = 0; i < kNormValues; ++i) sums[s] += xs[s][i] * xs[s][i];
+@@ -83,24 +92,38 @@ inline void hyper_norm_loaded_row(device const float *streams, device const floa
+ // each of its threads sums its values of stream q, then runs injection dot q
+ // over every stream's values in order, and writes stream q's normalized
+ // values.
+-inline void hyper_norm_quarter_row(device const float *streams, device const float *norm,
++template <uint kNormHidden, bool Combine = false, typename StreamPtr>
++inline void hyper_norm_quarter_row(StreamPtr streams, device const float *norm,
+                                    device const float *inject, device bfloat *normalized,
+                                    device float *weights, constant HyperConnectionParams &p, uint row,
+                                    uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
+-                                   threadgroup float *scales) {
++                                   threadgroup float *scales, device const bfloat *branch = nullptr) {
++  static_assert(kNormHidden % kRowThreads == 0, "whole values per thread and stream");
++  constexpr uint kNormValues = kNormHidden / kRowThreads;
+   if (row >= p.rows) return;
+   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
+   const uint width = kStreams * kNormHidden;
+-  device const float *x = streams + ulong(row) * width;
++  auto x = streams + ulong(row) * width;
+   float mine[kNormValues];
+-  for (uint i = 0; i < kNormValues; ++i) mine[i] = x[q * kNormHidden + tid + i * kRowThreads];
++  for (uint i = 0; i < kNormValues; ++i) {
++    const uint d = tid + i * kRowThreads;
++    const uint c = q * kNormHidden + d;
++    float value = x[c];
++    if constexpr (Combine) {
++      value += float(branch[ulong(row) * kNormHidden + d]) * weights[row * kStreams + q];
++      x[c] = value;
++    }
++    mine[i] = value;
++  }
+   float sum = 0.0f;
+   for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];
+   // The threadgroup's simdgroup `simdgroup` is quarter q's simdgroup
+   // simdgroup % kSimdgroups.
+   sum = simd_sum(sum);
+   if (lane == 0) scratch[simdgroup] = sum;
+-  threadgroup_barrier(mem_flags::mem_threadgroup);
++  // Other quarters read the updated streams for their injection dot products.
++  if constexpr (Combine) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
++  else threadgroup_barrier(mem_flags::mem_threadgroup);
+   if (tid == 0) {
+     float total = 0.0f;
+     for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+@@ -155,7 +178,10 @@ kernel void hyper_connection_norm_loaded(HYPER_NORM_ARGUMENTS, constant HyperCon
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint sg [[simdgroup_index_in_threadgroup]]) {
+   threadgroup float scratch[kSimdgroups * kStreams];
+-  hyper_norm_loaded_row(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
++  if (p.hidden == HYPER_CONNECTION_QWEN4_35B_HIDDEN)
++    hyper_norm_loaded_row<HYPER_CONNECTION_QWEN4_35B_HIDDEN>(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
++  else
++    hyper_norm_loaded_row<HYPER_CONNECTION_NORM_HIDDEN>(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
+ }
+ 
+ kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
+@@ -165,12 +191,36 @@ kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperC
+                                            uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+   threadgroup float scratch[kStreams * kSimdgroups];
+   threadgroup float scales[kStreams];
+-  hyper_norm_quarter_row(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
++  if (p.hidden == HYPER_CONNECTION_QWEN4_35B_HIDDEN)
++    hyper_norm_quarter_row<HYPER_CONNECTION_QWEN4_35B_HIDDEN>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
++                         scales);
++  else
++    hyper_norm_quarter_row<HYPER_CONNECTION_NORM_HIDDEN>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
+                          scales);
+ }
+ 
+ #undef HYPER_NORM_ARGUMENTS
+ 
++kernel void hyper_combine_norm_loaded(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
++  device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]], device float *weights [[buffer(4)]],
++  device const bfloat *branch [[buffer(5)]], constant HyperConnectionParams &p [[buffer(6)]],
++  uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
++  constexpr uint kNormHidden = HYPER_CONNECTION_QWEN4_35B_HIDDEN;
++  threadgroup float scratch[kStreams*kSimdgroups];
++  hyper_norm_loaded_row<kNormHidden, true>(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch, branch);
++}
++
++kernel void hyper_combine_norm_quarter(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
++  device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]], device float *weights [[buffer(4)]],
++  device const bfloat *branch [[buffer(5)]], constant HyperConnectionParams &p [[buffer(6)]],
++  uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {
++  constexpr uint kNormHidden = HYPER_CONNECTION_QWEN4_35B_HIDDEN;
++  threadgroup float scratch[kStreams*kSimdgroups];
++  threadgroup float scales[kStreams];
++  hyper_norm_quarter_row<kNormHidden, true>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch, scales, branch);
++}
++
++
+ // silu(low / streams) of the mix's low-rank projection, in place.
+ kernel void hyper_connection_low(device bfloat *low [[buffer(0)]],
+                                  constant HyperConnectionParams &p [[buffer(1)]],
+@@ -197,6 +247,15 @@ kernel void hyper_connection_low_table16(device const bfloat *low [[buffer(0)]],
+   }
+ }
+ 
++inline bfloat hyper_mix_value(device const bfloat *normalized, device const bfloat *gate,
++                              constant HyperConnectionParams &p, uint row, uint d) {
++  const ulong base = ulong(row) * p.streams * p.hidden + d;
++  float sum = 0.0f;
++  for (uint s = 0; s < p.streams; ++s)
++    sum += float(normalized[base + s * p.hidden]) * splash_sigmoid(float(gate[base + s * p.hidden]));
++  return bfloat(sum / p.streams);
++}
++
+ // The block's input: the mean over the streams of the normalized streams
+ // gated by sigmoid of the mix's up projection.
+ kernel void hyper_connection_mix(device const bfloat *normalized [[buffer(0)]],
+@@ -207,11 +266,7 @@ kernel void hyper_connection_mix(device const bfloat *normalized [[buffer(0)]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+   const uint row = group.x, d = group.y * kRowThreads + tid;
+   if (row >= p.rows || d >= p.hidden) return;
+-  const ulong base = ulong(row) * p.streams * p.hidden + d;
+-  float sum = 0.0f;
+-  for (uint s = 0; s < p.streams; ++s)
+-    sum += float(normalized[base + s * p.hidden]) * splash_sigmoid(float(gate[base + s * p.hidden]));
+-  mixed[ulong(row) * p.hidden + d] = bfloat(sum / p.streams);
++  mixed[ulong(row) * p.hidden + d] = hyper_mix_value(normalized, gate, p, row, d);
+ }
+ 
+ // The mix with the next projection's table (a decode step's rows, hidden a
+@@ -287,3 +342,33 @@ kernel void hyper_connection_stream_mean(device const float *streams [[buffer(0)
+   for (uint s = 0; s < p.streams; ++s) sum += x[s * p.hidden];
+   destination[ulong(p.row + row) * p.stride + p.column + d] = bfloat(sum / float(p.streams));
+ }
++
++kernel void hyper_connection_low_int8(device const bfloat *low [[buffer(0)]], device char *codes [[buffer(1)]],
++                                      device float2 *scales [[buffer(2)]], constant HyperConnectionParams &p [[buffer(3)]],
++                                      uint2 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                                      uint lane [[thread_index_in_simdgroup]]) {
++  const uint g = tid.x * 4 + sg, row = tid.y;
++  if (g >= p.rank / 64) return;
++  const ulong at = ulong(row) * p.rank + 64 * g;
++  const bfloat a = bfloat(splash_silu(float(low[at + lane]) / p.streams));
++  const bfloat b = bfloat(splash_silu(float(low[at + lane + 32]) / p.streams));
++  const uint stride = (p.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
++  write_prefill_int8_group(a, b, codes, scales, at, g, row, stride, lane);
++}
++
++kernel void hyper_connection_mix_int8(device const bfloat *normalized [[buffer(0)]], device const bfloat *gate [[buffer(1)]],
++                                      device bfloat *mixed [[buffer(2)]], device char *codes [[buffer(3)]],
++                                      device float2 *scales [[buffer(4)]], constant HyperConnectionParams &p [[buffer(5)]],
++                                      uint2 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
++                                      uint lane [[thread_index_in_simdgroup]]) {
++  const uint g = tid.x * 4 + sg, row = tid.y;
++  if (g >= p.hidden / 64) return;
++  const uint d = g * 64 + lane;
++  const ulong at = ulong(row) * p.hidden + 64 * g;
++  const bfloat a = hyper_mix_value(normalized, gate, p, row, d);
++  const bfloat b = hyper_mix_value(normalized, gate, p, row, d + 32);
++  mixed[at + lane] = a;
++  mixed[at + lane + 32] = b;
++  const uint stride = (p.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
++  write_prefill_int8_group(a, b, codes, scales, at, g, row, stride, lane);
++}
+diff --git a/runtime/metal/kernels/shared/sparse_attention.metal b/runtime/metal/kernels/shared/sparse_attention.metal
+index ba65376..5863479 100644
+--- a/runtime/metal/kernels/shared/sparse_attention.metal
++++ b/runtime/metal/kernels/shared/sparse_attention.metal
+@@ -217,9 +217,13 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
+                       location_pages, places)                                  \
+   }
+ SPARSE_SPLIT(attention_q8_sparse_kv2_g12, 2, 12, 256, int8_t)
++SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
+ SPARSE_SPLIT(attention_bf16_sparse_kv2_g12, 2, 12, 256, bfloat)
++SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
+ SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12, 2, 12, 256, int8_t)
++SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
+ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat)
++SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
+ #undef SPARSE_LOCATED_SPLIT
+ #undef SPARSE_SPLIT
+ #undef SPARSE_SPLIT_BODY
+@@ -275,5 +279,6 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat)
+   SPARSE_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)                     \
+   SPARSE_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
+ SPARSE_REDUCE(attention_sparse_reduce_kv2_g12, 2, 12, 256)
++SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
+ #undef SPARSE_REDUCE
+ #undef SPARSE_REDUCE_KERNEL
+diff --git a/runtime/model/DFlashDraft.cpp b/runtime/model/DFlashDraft.cpp
+index 6aa8c1d..edae4f0 100644
+--- a/runtime/model/DFlashDraft.cpp
++++ b/runtime/model/DFlashDraft.cpp
+@@ -52,7 +52,7 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
+ } // namespace
+ 
+ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
+-                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers) {
++                              uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers, bool qwen4Causal) {
+   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
+   if (targetLayers.empty() || targetLayers.size() > most ||
+       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
+@@ -63,17 +63,19 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
+   if (!intermediateSize || intermediateSize % 64)
+     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
+   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
++  const uint32_t queries = qwen4Causal ? SPLASH_QWEN4_DRAFT_QUERY_HEADS : SPLASH_DRAFT_QUERY_HEADS;
++  const uint32_t kvHeads = qwen4Causal ? SPLASH_QWEN4_DRAFT_KV_HEADS : SPLASH_DRAFT_KV_HEADS;
+   DFlashDraftLayout layout{.layers = layers,
+                            .hiddenSize = hiddenSize,
+                            .vocabularySize = vocabularySize,
+                            .dynamicSize = draft_dynamic_width(hiddenSize),
+-                           .qkvSize = SPLASH_DRAFT_QKV_WIDTH,
+-                           .attentionSize = SPLASH_DRAFT_ATTENTION_WIDTH,
++                           .qkvSize = (queries + 2 * kvHeads) * SPLASH_DRAFT_HEAD_DIMENSION,
++                           .attentionSize = queries * SPLASH_DRAFT_HEAD_DIMENSION,
+                            .intermediateSize = intermediateSize,
+                            .attentionHeadDimension = SPLASH_DRAFT_HEAD_DIMENSION,
+                            .rotaryTheta = rotaryTheta,
+                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
+-                           .kvHeads = SPLASH_DRAFT_KV_HEADS,
++                           .kvHeads = kvHeads,
+                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
+   std::ranges::copy(targetLayers, layout.targetLayers.begin());
+   requireLayout(layout);
+diff --git a/runtime/model/DFlashDraft.hpp b/runtime/model/DFlashDraft.hpp
+index 598d161..39a1600 100644
+--- a/runtime/model/DFlashDraft.hpp
++++ b/runtime/model/DFlashDraft.hpp
+@@ -123,7 +123,7 @@ struct DFlashDraftLayout final {
+ // selector are those the kernels are built for.
+ [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
+                                             uint32_t intermediateSize, float rotaryTheta,
+-                                            std::span<const uint32_t> targetLayers);
++                                            std::span<const uint32_t> targetLayers, bool qwen4Causal = false);
+ 
+ struct DFlashDecodeBuffers final {
+   ops::LinearScratch linearScratch{};
+diff --git a/runtime/model/ExpertStore.cpp b/runtime/model/ExpertStore.cpp
+index a1eb4ed..6670ae0 100644
+--- a/runtime/model/ExpertStore.cpp
++++ b/runtime/model/ExpertStore.cpp
+@@ -16,6 +16,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cmath>
+ #include <cstring>
+ #include <exception>
+ #include <iomanip>
+@@ -414,6 +415,13 @@ struct ExpertStore::Impl {
+   std::vector<std::function<void()>> checks;
+   std::vector<Size> sizes;
+   std::vector<Block> blocks;
++  // A positive increment doubles every eight traversals. Old counts therefore
++  // lose half their relative weight without visiting every counter at each load.
++  std::vector<float> routeFrequency;
++  std::vector<std::pair<float, uint32_t>> evictionCandidates;
++  float frequencyIncrement = 1.0f, frequencyGrowth = 1.0f;
++  void selectFrequencyVictims(Size &size, uint32_t block);
++
+   // The staging's places, and which of them the round being staged holds.
+   Places places;
+   std::vector<uint8_t> taken;
+@@ -500,6 +508,30 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
+   --counters.resident;
+ }
+ 
++// Reserve exactly the slots this load lacks, excluding experts its GPU work
++// still uses. Claiming the reserved free slots below updates the ordinary
++// slot tables, chunk ownership, and residency counters.
++void ExpertStore::Impl::selectFrequencyVictims(Size &size, uint32_t block) {
++  uint32_t free = 0;
++  evictionCandidates.clear();
++  for (uint32_t slot = 0; slot < size.recycling.size(); ++slot) {
++    const uint32_t owner = size.ownerBlock[slot];
++    if (owner == kNoSlot) {
++      ++free;
++      continue;
++    }
++    const uint32_t expert = size.ownerExpert[slot];
++    if (owner != block || routedIn[expert] != serial)
++      evictionCandidates.emplace_back(routeFrequency[uint64_t{owner} * shape.experts + expert], slot);
++  }
++  if (free >= pending.size()) return;
++  const size_t needed = pending.size() - free;
++  if (needed > evictionCandidates.size())
++    throw std::logic_error("not enough unpinned expert slots for this load");
++  std::nth_element(evictionCandidates.begin(), evictionCandidates.begin() + needed, evictionCandidates.end());
++  for (size_t i = 0; i < needed; ++i) size.recycling.free(evictionCandidates[i].second);
++}
++
+ // Routes block `index`'s load: the experts its tiles name, each once; those
+ // resident keep their slots, and the others claim one each, in expert order
+ // (stage reads consecutive experts together).
+@@ -509,6 +541,13 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
+   Size &size = sizes[block.size];
+   const bool chunk = longChunk(rows);
+   ++serial;
++  if (!routeFrequency.empty()) {
++    frequencyIncrement *= frequencyGrowth;
++    if (frequencyIncrement > 1048576.0f) {
++      for (float &frequency : routeFrequency) frequency /= frequencyIncrement;
++      frequencyIncrement = 1.0f;
++    }
++  }
+   pendingBlock = index;
+   // Every routed expert's slot, for the passes after the load.
+   uint32_t *loadTable = static_cast<uint32_t *>(loadTables.contents()) + uint64_t{index} * shape.experts;
+@@ -518,6 +557,8 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
+       const uint32_t expert = tile.expert;
+       if (expert >= shape.experts || routedIn[expert] == serial) continue;
+       routedIn[expert] = serial;
++      if (!chunk && !routeFrequency.empty())
++        routeFrequency[uint64_t{index} * shape.experts + expert] += frequencyIncrement;
+       ++use.routed;
+       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
+         size.recycling.touch(slot, serial, chunk);
+@@ -526,6 +567,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
+       }
+       pending.push_back({expert, kNoSlot});
+     }
++  if (!routeFrequency.empty() && !pending.empty()) selectFrequencyVictims(size, index);
+   // Consecutive experts read together (stage).
+   std::ranges::sort(pending);
+   uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
+@@ -1137,6 +1179,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed,
+     impl.blocks.push_back(
+         {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot)});
+   const uint32_t blocks = static_cast<uint32_t>(impl.blocks.size());
++  if (options.frequencyEviction && blocks) {
++    impl.routeFrequency.resize(uint64_t{blocks} * shape.experts);
++    impl.frequencyGrowth = std::exp2(1.0f / (8 * blocks));
++  }
+   const uint64_t minimum = minimumBytesOf(geometry, blocks, shape);
+   if (options.memoryBytes < minimum)
+     throw std::invalid_argument("expert memory of " + std::to_string(options.memoryBytes >> 20) +
+diff --git a/runtime/model/ExpertStore.hpp b/runtime/model/ExpertStore.hpp
+index 6ee40e3..3851a11 100644
+--- a/runtime/model/ExpertStore.hpp
++++ b/runtime/model/ExpertStore.hpp
+@@ -152,6 +152,8 @@ struct ExpertStoreOptions final {
+   // size needs larger ones to fit the expert kernels' table
+   // (streamedExpertChunkLayout).
+   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
++  // Weight recent routing frequencies when selecting slots to evict.
++  bool frequencyEviction = false;
+ };
+ 
+ class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
+diff --git a/runtime/model/ModelDescriptor.hpp b/runtime/model/ModelDescriptor.hpp
+index 19e2735..2d58a90 100644
+--- a/runtime/model/ModelDescriptor.hpp
++++ b/runtime/model/ModelDescriptor.hpp
+@@ -28,7 +28,7 @@ using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayou
+ // more value here. Refusals name them in this order, and a config's model type
+ // finds its family among those of its type in it (describeSourceModel).
+ inline constexpr std::tuple kFamilies{Qwen3_8Layout{}, Qwen3_6MoeLayout{}, kQwen3_5_122BLayout, Qwen4ExpLayout{},
+-                                      FlintLayout{}, Inkling2LoopLayout{}};
++                                      FlintLayout{}, Inkling2LoopLayout{}, kQwen4Moe35B};
+ static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
+                          kFamilies),
+               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
+diff --git a/runtime/model/ModelDescriptor.mm b/runtime/model/ModelDescriptor.mm
+index 733d0d2..e9eb299 100644
+--- a/runtime/model/ModelDescriptor.mm
++++ b/runtime/model/ModelDescriptor.mm
+@@ -383,6 +383,8 @@ void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, Target
+                   {"ple_conv_kernel_size", target.pleConvolutionTaps},
+                   {"ple_embed_dim", target.pleWidth()},
+                   {"eos_token_id", target.pleEosToken}});
++  if (target.modelType == "qwen4_moe_text" && text[@"seed"])
++    requireNumbers(text, sourceName(source), "text config", {{"seed", 1234}});
+   const std::array<uint32_t, 1> pleLayers{target.pleLayer + 1};
+   requireWholes(requireArray(text, @"ple_layer_ids", "text config ple_layer_ids"), pleLayers, sourceName(source),
+                 "text config ple_layer_ids");
+@@ -686,7 +688,7 @@ void requireQuantization(NSDictionary *config) {
+ // as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
+ // adapter: a config without one takes its target's, and one that states
+ // another is refused.
+-DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
++DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target, bool qwen4Causal) {
+   NSArray *architectures =
+       requireArray(draft, @"architectures", "draft architectures");
+   if (architectures.count != 1 ||
+@@ -695,20 +697,20 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
+   requireNumbers(draft, "checkpoint", "draft config",
+                  {{"hidden_size", target.hiddenSize},
+                   {"vocab_size", target.vocabularySize},
+-                  {"num_attention_heads", SPLASH_DRAFT_QUERY_HEADS},
+-                  {"num_key_value_heads", SPLASH_DRAFT_KV_HEADS},
++                  {"num_attention_heads", qwen4Causal ? SPLASH_QWEN4_DRAFT_QUERY_HEADS : SPLASH_DRAFT_QUERY_HEADS},
++                  {"num_key_value_heads", qwen4Causal ? SPLASH_QWEN4_DRAFT_KV_HEADS : SPLASH_DRAFT_KV_HEADS},
+                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
+                   {"sliding_window", ExecutionLimits::draftContextTokens},
+                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+   requireBooleans(draft, "draft config",
+-                  {{"is_causal", false},
++                  {{"is_causal", qwen4Causal},
+                    {"attention_bias", false},
+                    {"tie_word_embeddings", false}});
+   // The count of target layers its ids number, where its config states it
+   // (num_target_layers): its target's, so that its ids name the target's
+   // layers (a draft numbered by another count, such as Inkling 2's weight
+   // layers beside its 48 applications, would read other rows).
+-  if (draft[@"num_target_layers"])
++  if (draft[@"num_target_layers"] && draft[@"num_target_layers"] != [NSNull null])
+     requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.layers}});
+   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
+                "silu", "checkpoint", "draft config hidden_act");
+@@ -758,7 +760,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
+   // their edges (selector_softcap_mode after_correction, the one placement
+   // the selector runs), stated where its target has one; and its tokens
+   // (valid_vocab_size).
+-  if (target.logitSoftcap != 0.0F || flash[@"final_logit_softcapping"]) {
++  if (target.logitSoftcap != 0.0F || (flash[@"final_logit_softcapping"] && flash[@"final_logit_softcapping"] != [NSNull null])) {
+     requireNumbers(flash, "checkpoint", "draft config dflash_config",
+                    {{"final_logit_softcapping", target.logitSoftcap}});
+     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
+@@ -786,7 +788,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
+                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
+                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
+                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
+-                  targetLayers);
++                  targetLayers, qwen4Causal);
+   // Every layer slides (layer_types), as the draft kernels attend each
+   // layer's window (sliding_window) alone: a full layer read as sliding
+   // drafts from keys it was not trained on, and decodes slower.
+@@ -927,7 +929,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
+     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
+       layout.experts = ggufRoutedExperts(text, layout);
+     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
+-    if (draft) dflashLayout = readDraftLayout(draft, layout);
++    if (draft) dflashLayout = readDraftLayout(draft, layout, layout.family == kQwen4Moe35B.family);
+   }, *target);
+   // The family's tower, projecting into its text model's width.
+   const ops::VisionLayout vision = std::visit(
+diff --git a/runtime/model/ModelFactory.cpp b/runtime/model/ModelFactory.cpp
+index e12541b..57e33f9 100644
+--- a/runtime/model/ModelFactory.cpp
++++ b/runtime/model/ModelFactory.cpp
+@@ -93,7 +93,9 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
+   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
+                                    .floorBytes = options.expertFloorBytes,
+                                    .floorShare = options.expertFloorShare,
+-                                   .readers = options.readers};
++                                   .readers = options.readers,
++                                   .frequencyEviction = descriptor.family() == kQwen4Moe35B.family &&
++                                                        options.expertFloorBytes == options.expertMemoryBytes};
+   return std::visit(
+       [&](const auto &layout) -> TargetWeights {
+         const std::filesystem::path directory = root / "target";
+diff --git a/runtime/model/Qwen4Exp.cpp b/runtime/model/Qwen4Exp.cpp
+index c7b6562..1238444 100644
+--- a/runtime/model/Qwen4Exp.cpp
++++ b/runtime/model/Qwen4Exp.cpp
+@@ -134,6 +134,27 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
+ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
+   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
+                                 "ple.ple_embedding.";
++  // MLX-LM stores one table per head. Its config seed replaces the hash buffers.
++  if (layout.modelType == "qwen4_moe_text" && checkpoint.find(embedding + "ngram_embedding.0.weight")) {
++    std::vector<uint64_t> sizes, offsets, multipliers;
++    uint64_t rows = 0;
++    for (uint32_t h = 0; h < layout.pleHeads(); ++h) {
++      const auto &tensor = checkpoint.require(embedding + "ngram_embedding." + std::to_string(h) + ".weight");
++      if (tensor.shape.size() != 2) throw WeightStoreError("invalid PLE head table");
++      offsets.push_back(rows);
++      sizes.push_back(tensor.shape.front());
++      rows += sizes.back();
++    }
++    constexpr uint64_t gamma = 0x9e3779b97f4a7c15ULL;
++    const uint64_t half = uint64_t{INT64_MAX} / layout.vocabularySize / 2;
++    for (uint32_t i = 0; i < layout.pleNgram; ++i) {
++      uint64_t value = 1234 + gamma * (i + 2);
++      value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++      value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
++      multipliers.push_back(2 * ((value ^ (value >> 31)) % half) + 1);
++    }
++    return checkedPleHash(layout, multipliers, offsets, sizes, rows);
++  }
+   const auto values = [&](const char *name, uint64_t count, double limit) {
+     const SourceTensor &tensor = checkpoint.require(embedding + name);
+     if (tensor.dtype != "I64" || tensor.shape != std::vector<uint64_t>{count})
+diff --git a/runtime/model/Qwen4Exp.hpp b/runtime/model/Qwen4Exp.hpp
+index 2cc1c9b..f690d87 100644
+--- a/runtime/model/Qwen4Exp.hpp
++++ b/runtime/model/Qwen4Exp.hpp
+@@ -42,7 +42,7 @@ struct SparseRowStoreOptions;
+ struct Qwen4ExpLayout final : QwenHybridLayout {
+   // Its config's text model type and its GGUFs' architecture; an MLX
+   // checkpoint of it loads too.
+-  static constexpr std::string_view modelType = "qwen4_exp_text";
++  std::string_view modelType = "qwen4_exp_text";
+   static constexpr std::string_view ggufArchitecture = "qwen4exp";
+   // The PLE n-gram hash's end-of-sequence token, the first stop token, which
+   // cuts an n-gram short; and the token it reads at every position of an
+@@ -97,6 +97,31 @@ struct Qwen4ExpLayout final : QwenHybridLayout {
+   bool operator==(const Qwen4ExpLayout &) const = default;
+ };
+ 
++// Qwen4-35B-A3B uses the same block operations with narrower streams and MoE.
++inline constexpr Qwen4ExpLayout kQwen4Moe35B = [] {
++  Qwen4ExpLayout layout;
++  layout.modelType = "qwen4_moe_text";
++  layout.family = "Qwen4-35B-A3B";
++  layout.nativeContextTokens = 1'048'576;
++  layout.yarnContextTokens = layout.nativeContextTokens;
++  layout.layers = 40;
++  layout.hiddenSize = 2048;
++  layout.packedGdnWidth = 12544;
++  layout.packedFullWidth = 9216;
++  layout.convolutionDimension = 8192;
++  layout.gdnValueHeads = 32;
++  layout.attentionWidth = 4096;
++  layout.attentionQueryHeads = 16;
++  layout.attentionNormMean = 1.49024F;
++  layout.experts = 256;
++  layout.expertsPerToken = 8;
++  layout.expertIntermediateSize = 512;
++  layout.hyperRank = 256;
++  layout.pleHeadDimension = 128;
++  layout.draftVocabulary = {98'304, 248'000};
++  return layout;
++}();
++
+ // The family's kernels are compiled for its shape: the hyper-connection norm's
+ // streams and width, the n-gram hash's n-grams and heads, and the QSA
+ // indexer's heads, head width and blocks, which are the sparse attention's.
+diff --git a/runtime/model/Qwen4ExpTarget.cpp b/runtime/model/Qwen4ExpTarget.cpp
+index 383eccc..9d4233a 100644
+--- a/runtime/model/Qwen4ExpTarget.cpp
++++ b/runtime/model/Qwen4ExpTarget.cpp
+@@ -131,21 +131,21 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
+ }
+ 
+ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
+-                                          metal::MetalBuffer output, const ops::Projection *next) const {
++                                          metal::MetalBuffer output, const ops::Projection *next, bool combine) const {
+   const Qwen4Scratch &h = step.scratch;
+   const ops::LinearScratch scratch = step.buffers.linearScratch;
+   const ops::Linear &linear = this->linear(step);
+   const ops::HyperShape hs = hyperShape(geometry_);
+   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
+-                                step.rows);
++                                step.rows, combine ? h.branch : metal::MetalBuffer{});
+   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
+              linear.plan(hyper.down, step.rows));
+   const ops::LinearPlan upPlan = linear.plan(hyper.up, step.rows);
+-  ops::PreparedInput prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
++  ops::PreparedInput prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input(hs.hidden == HYPER_CONNECTION_QWEN4_35B_HIDDEN));
+   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+              hyper.up, upPlan);
+   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
+-                                      next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain);
++                                      next ? linear.plan(*next, step.rows).input(hs.hidden == HYPER_CONNECTION_QWEN4_35B_HIDDEN) : ops::LinearInput::Plain);
+ }
+ 
+ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
+@@ -212,8 +212,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
+                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
+       },
+       layer.mixer);
+-  ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), rows);
+-  addMix(step, layer.ffnHyper, b.normalized);
++  addMix(step, layer.ffnHyper, b.normalized, nullptr, true);
+   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
+ }
+ 
+diff --git a/runtime/model/Qwen4ExpTarget.hpp b/runtime/model/Qwen4ExpTarget.hpp
+index f4b1179..a94a57b 100644
+--- a/runtime/model/Qwen4ExpTarget.hpp
++++ b/runtime/model/Qwen4ExpTarget.hpp
+@@ -90,7 +90,7 @@ private:
+   // and with `next`, the projection that reads `output` first takes the
+   // table the mix writes (the returned input).
+   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
+-                            const ops::Projection *next = nullptr) const;
++                            const ops::Projection *next = nullptr, bool combine = false) const;
+   // The QSA of the attention layer the step reaches next: the indexer's
+   // projections of the step's rows; a prompt sequence's blocks its rows
+   // complete into its index and its pending keys after them, or a verify
+diff --git a/runtime/model/RuntimeArenas.hpp b/runtime/model/RuntimeArenas.hpp
+index 6c67a36..8477f70 100644
+--- a/runtime/model/RuntimeArenas.hpp
++++ b/runtime/model/RuntimeArenas.hpp
+@@ -125,10 +125,9 @@ struct RuntimeGeometry final {
+     result.target.ropeScaling = descriptor.ropeScaling;
+     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
+     result.streamedExperts = parts.experts;
+-    // Streamed experts run the staged passes on the slots their load fills
+-    // (MoE::addRouted), so a start that streams them takes no int8 passes:
+-    // the plan from the files and the model as it loaded decide it alike.
+-    if (parts.experts) result.target.moeInt8Experts = false;
++    // Qwen4 can run its int8 prefill passes after the streamed load
++    // publishes every routed expert's slot. Other streamed models use staged passes.
++    if (parts.experts && descriptor.family() != kQwen4Moe35B.family) result.target.moeInt8Experts = false;
+     if (parts.experts || parts.kv) {
+       result.prefillChunks = kPrefillGroupChunks;
+     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
+diff --git a/runtime/model/SafetensorsImage.cpp b/runtime/model/SafetensorsImage.cpp
+index bddd8ea..e03575b 100644
+--- a/runtime/model/SafetensorsImage.cpp
++++ b/runtime/model/SafetensorsImage.cpp
+@@ -103,6 +103,28 @@ public:
+     image_.repack(std::move(repack));
+   }
+ 
++  // MLX-LM packs the injection rows after the rank rows of the down projection.
++  void hyperProjections(const std::string &stem, uint32_t rank, uint32_t streams, uint32_t injectRows) {
++    const std::string down = stem + "input_mix_weight_down";
++    const std::string up = stem + "input_mix_weight_up";
++    if (!injectRows || checkpoint_.find(stem + "block_inject_weight.weight")) {
++      projection(down, rank, streams);
++      projection(up, streams, rank);
++      if (injectRows) floatValues(stem + "block_inject_weight", injectRows, streams);
++      return;
++    }
++    auto source = requireQuantized(down, rank + injectRows, streams);
++    source.rows = rank;
++    auto repack = image_.planes(gguf_format_of(source.type), rank, streams, down);
++    repack.sources.push_back(source);
++    image_.repack(std::move(repack));
++    projection(up, streams, rank);
++    source.first = rank;
++    source.rows = injectRows;
++    image_.copyAt(image_.section(uint64_t{injectRows} * streams * sizeof(float)), source,
++                  Conversion::DequantizeToFloat32);
++  }
++
+   // The routed experts' [rows, columns] tensors of one projection (gate_proj,
+   // up_proj or down_proj) under the MLP prefix `mlp`, as one tensor of
+   // experts * rows rows (gguf::ImageBuilder::expertPlanes): MLX's one stacked
+@@ -229,7 +251,9 @@ public:
+   // their format's native rows, back to back after their descriptor; with
+   // `stream`, rows that stream from the checkpoint instead
+   // (gguf::Image::streamedRows), the copies naming where each shard is.
+-  void shardedTable(const std::string &stem, uint64_t columns, bool stream) {
++  void shardedTable(std::string stem, uint64_t columns, bool stream) {
++    if (!checkpoint_.find(stem + "0.weight") && stem.ends_with("shards."))
++      stem.resize(stem.size() - std::string_view("shards.").size());
+     std::vector<TensorRows> shards;
+     for (uint32_t shard = 0;; ++shard) {
+       const std::string module = stem + std::to_string(shard);
+@@ -761,9 +785,7 @@ template <class Walk> void ffn(Walk &b, const QwenTargetDimensions &g, const std
+ template <class Walk> void hyper(Walk &b, const QwenTargetDimensions &g, const std::string &stem, bool inject) {
+   const uint64_t streams = g.streamWidth();
+   b.norm(stem + "hc_norm", streams);
+-  b.projection(stem + "input_mix_weight_down", g.hyperRank, streams);
+-  b.projection(stem + "input_mix_weight_up", streams, g.hyperRank);
+-  if (inject) b.floatValues(stem + "block_inject_weight", g.hyperConnections, streams);
++  b.hyperProjections(stem, g.hyperRank, streams, inject ? g.hyperConnections : 0);
+ }
+ 
+ // A layer, by what its geometry holds: before its mixer and its FFN a norm,
+diff --git a/runtime/ops/DraftAttention.cpp b/runtime/ops/DraftAttention.cpp
+index 040b3b3..33ec396 100644
+--- a/runtime/ops/DraftAttention.cpp
++++ b/runtime/ops/DraftAttention.cpp
+@@ -80,12 +80,14 @@ void requireLanes(uint32_t lanes) {
+ // The draft attention the kernels are built for (metal/abi/DraftAttention.h),
+ // over a hidden state of any whole number of convolution groups.
+ void requireCompiledShape(DraftAttentionShape shape) {
++  const bool causal = shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS;
++  const uint32_t heads = causal ? SPLASH_QWEN4_DRAFT_QUERY_HEADS : SPLASH_DRAFT_QUERY_HEADS;
++  const uint32_t kv = causal ? SPLASH_QWEN4_DRAFT_KV_HEADS : SPLASH_DRAFT_KV_HEADS;
+   const DraftAttentionShape compiled{shape.hiddenSize,
+                                      draft_dynamic_width(shape.hiddenSize),
+-                                     SPLASH_DRAFT_QKV_WIDTH,
+-                                     SPLASH_DRAFT_ATTENTION_WIDTH,
+-                                     SPLASH_DRAFT_QUERY_HEADS,
+-                                     SPLASH_DRAFT_KV_HEADS,
++                                     (heads + 2 * kv) * SPLASH_DRAFT_HEAD_DIMENSION,
++                                     heads * SPLASH_DRAFT_HEAD_DIMENSION,
++                                     heads, kv,
+                                      SPLASH_DRAFT_HEAD_DIMENSION};
+   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP || shape != compiled)
+     throw std::invalid_argument("unsupported compiled draft attention shape");
+@@ -97,7 +99,7 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
+   const uint64_t rows = uint64_t{lanes_} * kRows;
+   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
+   const uint64_t partialBytes =
+-      uint64_t{lanes_} * shape_.kvHeads * splits_ * kPartialBytes;
++      uint64_t{lanes_} * (shape_.queryHeads / 4) * splits_ * kPartialBytes;
+   return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
+           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
+ }
+@@ -162,7 +164,7 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
+   const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
+   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
+   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
+-  graph.add("draft_attention_qkv",
++  graph.add(shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS ? "draft_attention_qkv_causal" : "draft_attention_qkv",
+             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
+              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
+              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
+@@ -197,10 +199,10 @@ void DraftAttention::addDecode(
+                      buffers.persistentValues);
+   bindings.push_back(buffers.queryKeys);
+   bindings.push_back(buffers.queryValues);
+-  graph.add("draft_attention_bf16_split", std::move(bindings), params,
+-            {shape.kvHeads, lanes, plan.splits()});
+-  graph.add("draft_attention_bf16_reduce", {buffers.groupedQueries}, params,
+-            {shape.kvHeads, lanes, 1});
++  graph.add(shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS ? "draft_attention_bf16_split_causal" : "draft_attention_bf16_split", std::move(bindings), params,
++            {shape.queryHeads / 4, lanes, plan.splits()});
++  graph.add(shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS ? "draft_attention_bf16_reduce_causal" : "draft_attention_bf16_reduce", {buffers.groupedQueries}, params,
++            {shape.queryHeads / 4, lanes, 1});
+ }
+ 
+ void DraftAttention::addContextPrefill(
+@@ -216,7 +218,7 @@ void DraftAttention::addContextPrefill(
+   requireBytes(keys, ringBytes(shape), "draft key ring");
+   requireBytes(values, ringBytes(shape), "draft value ring");
+   const DraftContextParams params{tokens, startPosition};
+-  graph.add("prefill_draft_context_kv",
++  graph.add(shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS ? "prefill_draft_context_kv_causal" : "prefill_draft_context_kv",
+             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
+              std::move(ropeSin), std::move(keys), std::move(values)},
+             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
+@@ -257,7 +259,7 @@ void DraftAttention::addContextCommit(
+   appendLaneBindings(bindings, persistentKeys, persistentValues);
+   bindings.push_back(std::move(retainedRows));
+   bindings.push_back(std::move(laneRows));
+-  graph.add("draft_context_kv_commit", std::move(bindings), params,
++  graph.add(shape.queryHeads == SPLASH_QWEN4_DRAFT_QUERY_HEADS ? "draft_context_kv_commit_causal" : "draft_context_kv_commit", std::move(bindings), params,
+             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
+ }
+ 
+diff --git a/runtime/ops/HyperConnection.cpp b/runtime/ops/HyperConnection.cpp
+index ea82677..3c6a263 100644
+--- a/runtime/ops/HyperConnection.cpp
++++ b/runtime/ops/HyperConnection.cpp
+@@ -1,6 +1,7 @@
+ #include "ops/HyperConnection.hpp"
+ 
+ #include "metal/abi/HyperConnection.h"
++#include "metal/abi/Gguf.h"
+ #include "ops/BufferExtent.hpp"
+ 
+ #include <stdexcept>
+@@ -30,6 +31,13 @@ uint64_t streamBytes(HyperShape shape, uint32_t rows) { return uint64_t{rows} *
+ uint64_t bfloat16Bytes(uint32_t rows, uint32_t width) { return uint64_t{rows} * width * sizeof(uint16_t); }
+ uint64_t weightBytes(HyperShape shape, uint32_t rows) { return uint64_t{rows} * shape.streams * sizeof(float); }
+ 
++void requireInt8Scratch(const LinearScratch &scratch, uint32_t width, uint32_t rows) {
++  if (width % GGUF_PREFILL_INT8_GROUP) throw std::invalid_argument("incomplete prefill int8 group");
++  const uint64_t stride = (uint64_t{rows} + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
++  requireBytes(scratch.input, gguf_prefill_int8_table_bytes(width, stride), "hyper int8 codes");
++  requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(width, stride), "hyper int8 scales");
++}
++
+ } // namespace
+ 
+ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
+@@ -43,9 +51,10 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
+ 
+ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
+                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
+-                              HyperShape shape, uint32_t rows) {
++                              HyperShape shape, uint32_t rows, metal::MetalBuffer residual) {
+   requireShape(shape);
+-  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || shape.hidden != HYPER_CONNECTION_NORM_HIDDEN)
++  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS ||
++      (shape.hidden != HYPER_CONNECTION_NORM_HIDDEN && shape.hidden != HYPER_CONNECTION_QWEN4_35B_HIDDEN))
+     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
+   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+   const bool injects = static_cast<bool>(inject);
+@@ -56,13 +65,23 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
+     requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
+     requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
+   }
++  const bool fused = residual && injects && shape.hidden == HYPER_CONNECTION_QWEN4_35B_HIDDEN && rows > 1;
++  if (residual) {
++    if (fused) requireBytes(residual, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
++    else addCombine(graph, streams, residual, weights, shape, rows);
++  }
+   // A mix without injection binds its norm in the unused slots.
+   std::vector<metal::MetalBuffer> bindings{std::move(streams), norm.buffer, injects ? inject : norm.buffer,
+                                            std::move(normalized), injects ? weights : norm.buffer};
+   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
+   // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
+   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+-  graph.add(quarters ? "hyper_connection_norm_quarters" : "hyper_connection_norm_loaded", std::move(bindings),
++  const char *kernel = quarters ? "hyper_connection_norm_quarters" : "hyper_connection_norm_loaded";
++  if (fused) {
++    bindings.push_back(std::move(residual));
++    kernel = quarters ? "hyper_combine_norm_quarter" : "hyper_combine_norm_loaded";
++  }
++  graph.add(kernel, std::move(bindings),
+             hyperParams(shape, rows, injects), {rows, 1, 1},
+             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
+ }
+@@ -76,6 +95,12 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
+               {kThreads, 1, 1});
+     return {};
+   }
++  if (layout == LinearInput::PrefillInt8) {
++    requireInt8Scratch(scratch, shape.rank, rows);
++    graph.add("hyper_connection_low_int8", {low, scratch.input, scratch.sums}, hyperParams(shape, rows),
++              {(shape.rank / 64 + 3) / 4, rows, 1}, {128, 1, 1});
++    return {std::move(low), layout};
++  }
+   requireTableScratch(scratch, layout, shape.rank, rows);
+   graph.add(std::string("hyper_connection_low") + tableSuffix(layout), {low, scratch.input, scratch.sums},
+             hyperParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+@@ -94,6 +119,12 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
+               hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+     return {};
+   }
++  if (layout == LinearInput::PrefillInt8) {
++    requireInt8Scratch(scratch, shape.hidden, rows);
++    graph.add("hyper_connection_mix_int8", {normalized, gate, mixed, scratch.input, scratch.sums}, hyperParams(shape, rows),
++              {(shape.hidden / 64 + 3) / 4, rows, 1}, {128, 1, 1});
++    return {std::move(mixed), layout};
++  }
+   // Each threadgroup writes whole spans of its 256 values.
+   if (shape.hidden % kThreads) throw std::invalid_argument("a mix table takes whole threadgroups of values");
+   requireTableScratch(scratch, layout, shape.hidden, rows);
+diff --git a/runtime/ops/HyperConnection.hpp b/runtime/ops/HyperConnection.hpp
+index 6a67294..271bf97 100644
+--- a/runtime/ops/HyperConnection.hpp
++++ b/runtime/ops/HyperConnection.hpp
+@@ -31,10 +31,11 @@ struct HyperConnection final {
+   // The normalized streams (bf16) and, with inject, the injection weights
+   // (fp32 [rows][streams]), of the shape its kernels are compiled for
+   // (HYPER_CONNECTION_NORM_HIDDEN). A register-tile projection reading the
+-  // output prepares its own table.
++  // output prepares its own table. An optional residual applies the preceding
++  // branch with the old injection weights before computing the new ones.
+   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
+                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
+-                      HyperShape shape, uint32_t rows);
++                      HyperShape shape, uint32_t rows, metal::MetalBuffer residual = {});
+   // silu(low / streams) in place or, with a table layout, into the table
+   // alone, leaving `low` as it was.
+   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,
+diff --git a/runtime/ops/Linear.cpp b/runtime/ops/Linear.cpp
+index 7b4bd4d..0f636aa 100644
+--- a/runtime/ops/Linear.cpp
++++ b/runtime/ops/Linear.cpp
+@@ -166,8 +166,9 @@ const char *tableSuffix(LinearInput layout) noexcept {
+   return layout == LinearInput::Table16 ? "_table16" : "";
+ }
+ 
+-LinearInput LinearPlan::input() const noexcept {
++LinearInput LinearPlan::input(bool acceptsPrefillInt8) const noexcept {
+   if (rotated_) return LinearInput::Plain;
++  if (acceptsPrefillInt8 && config_.tile == LinearTile::GgufPrefillInt8) return LinearInput::PrefillInt8;
+   return config_.tile == LinearTile::GgufRegister ? LinearInput::Table16 : LinearInput::Plain;
+ }
+ uint64_t LinearPlan::gateScratchBytes() const noexcept {
+diff --git a/runtime/ops/Linear.hpp b/runtime/ops/Linear.hpp
+index 0552379..f27815c 100644
+--- a/runtime/ops/Linear.hpp
++++ b/runtime/ops/Linear.hpp
+@@ -323,7 +323,7 @@ public:
+   // The layout the producer of this plan's input writes. A rotated
+   // projection prepares its table from the rotated rows itself
+   // (LinearGguf.cpp), so its producer writes plain rows.
+-  [[nodiscard]] LinearInput input() const noexcept;
++  [[nodiscard]] LinearInput input(bool acceptsPrefillInt8 = false) const noexcept;
+   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
+   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
+ 
+diff --git a/runtime/ops/MoE.cpp b/runtime/ops/MoE.cpp
+index e286e88..5488cc9 100644
+--- a/runtime/ops/MoE.cpp
++++ b/runtime/ops/MoE.cpp
+@@ -229,7 +229,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights)
+           shape.expertsPerToken,
+           plan.tileRows(),
+           shape.experts,
+-          shape.expertIntermediateSize / GGUF_STAGED_COLUMNS,
++          shape.expertIntermediateSize / (plan.configuration().int8Passes ? GGUF_TILE_COLUMNS : GGUF_STAGED_COLUMNS),
+           shape.hiddenSize / GGUF_TILE_COLUMNS,
+           weights.stream != nullptr,
+           0};
+@@ -273,22 +273,49 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
+             MoeGatherInt8Params{hidden, shape.routesPerToken(), rows, routes},
+             {plan.maximumTiles(), hidden / 256, 1});
+   const std::string slices(compiledRouting(shape).slicesSuffix);
++  auto codeInput = scratch.groupedCodes, scaleInput = scratch.groupedScales;
+   const auto pass = [&](const char *name, const BlockExpertProjection &p, uint32_t k, uint32_t n,
+-                        const metal::MetalBuffer &output) {
++                        const metal::MetalBuffer &output, size_t gridOffset) {
+     graph.add(std::string("moe_expert_int8_") + p.routed.name() + "_" + name + slices,
+-              {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
+-               p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, output, weights.slotTable,
++              {codeInput, scaleInput, scratch.tileDescriptors, scratch.tileCount,
++               p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, output,
++               weights.stream ? weights.loadSlotTable : weights.slotTable,
+                weights.expertScales},
+               MoeInt8ExpertParams{k, n, shape.experts, p.routed.formatId, p.shared.formatId,
+                                   weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes},
+-              {n / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, {GGUF_PREFILL_INT8_THREADS, 1, 1});
++              {n / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, metal::IndirectGrid{scratch.tileCount, gridOffset},
++              {GGUF_PREFILL_INT8_THREADS, 1, 1});
+     graph.addresses(weights.chunks.planes());
+   };
+-  pass("gate", weights.gate, hidden, intermediate, scratch.expertIntermediate);
+-  pass("up", weights.up, hidden, intermediate, scratch.expertIntermediate);
+-  addGgufPrefillInt8Quantize(graph, scratch.expertIntermediate, scratch.groupedCodes, scratch.groupedScales,
+-                             intermediate, routes, routes);
+-  pass("down", weights.down, intermediate, hidden, scratch.expertOutput);
++  const auto &gate = weights.gate, &up = weights.up;
++  const bool fuse = shape.sharedSlices == 1 && !shape.gateSoftcap && !shape.upSoftcap &&
++                    gate.routed.formatId == GGUF_FMT_AF4G64 && up.routed.formatId == GGUF_FMT_AF4G64 &&
++                    gate.shared.formatId == GGUF_FMT_AF4G64 && up.shared.formatId == GGUF_FMT_AF4G64 &&
++                    scratch.inputCodes.sizeBytes() >= gguf_prefill_int8_scale_bytes(intermediate, routes);
++  if (fuse) {
++    // Gathering has consumed the ungrouped input. Reuse it for down's scales
++    // and the BF16 intermediate for down's narrower int8 codes.
++    graph.add("moe_expert_int8_af4g64_gate_up_quant",
++              {codeInput, scaleInput, scratch.tileDescriptors, scratch.tileCount,
++               gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
++               up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
++               scratch.expertIntermediate, scratch.inputCodes,
++               weights.stream ? weights.loadSlotTable : weights.slotTable, weights.expertScales},
++              MoeInt8ExpertParams{hidden, intermediate, shape.experts, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
++                                  weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes},
++              {intermediate / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1},
++              metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)},
++              {2 * GGUF_PREFILL_INT8_THREADS, 1, 1});
++    graph.addresses(weights.chunks.planes());
++    codeInput = scratch.expertIntermediate;
++    scaleInput = scratch.inputCodes;
++  } else {
++    pass("gate", gate, hidden, intermediate, scratch.expertIntermediate, offsetof(MoeTileCount, gate_up_grid));
++    pass("up", up, hidden, intermediate, scratch.expertIntermediate, offsetof(MoeTileCount, gate_up_grid));
++    addGgufPrefillInt8Quantize(graph, scratch.expertIntermediate, scratch.groupedCodes, scratch.groupedScales,
++                               intermediate, routes, routes);
++  }
++  pass("down", weights.down, intermediate, hidden, scratch.expertOutput, offsetof(MoeTileCount, down_grid));
+ }
+ 
+ // The combine, or with `convolution` the combine running a verify step's
+@@ -354,6 +381,9 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
+ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                       const BlockMoeWeights &weights, const MoePlan &plan) {
+   if (!weights.stream) throw std::invalid_argument("a resident MoE block's experts run after its routing alone");
++  // The streamed int8 path gathers and computes all groups after their slots
++  // are known, sharing the input quantization and all three passes.
++  if (plan.configuration().int8Passes) return;
+   addGather(graph, buffers, plan);
+   addExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, groupParams(plan, weights),
+              MOE_TILES_RESIDENT);
+@@ -366,10 +396,10 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                     const BlockMoeWeights &weights, const MoePlan &plan,
+                     const MoeCombineConvolution *convolution) {
+   const MoeGroupParams group = groupParams(plan, weights);
+-  if (weights.stream) {
+-    addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
+-  } else if (plan.configuration().int8Passes) {
++  if (plan.configuration().int8Passes) {
+     addInt8Experts(graph, buffers, weights, plan);
++  } else if (weights.stream) {
++    addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
+   } else {
+     addGather(graph, buffers, plan);
+     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
+diff --git a/runtime/ops/PagedAttention.cpp b/runtime/ops/PagedAttention.cpp
+index 75ae4a6..403f4d0 100644
+--- a/runtime/ops/PagedAttention.cpp
++++ b/runtime/ops/PagedAttention.cpp
+@@ -66,6 +66,7 @@ constexpr std::array kCompiledAttention{
+     CompiledAttention{16, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g8", "_kv2_g8"},
+     CompiledAttention{32, 2, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
+     CompiledAttention{24, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g12", "_kv2_vt"},
++    CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt"},
+     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+ };
+ 
+diff --git a/server/serve_options.py b/server/serve_options.py
+index af1635c..518ff1b 100644
+--- a/server/serve_options.py
++++ b/server/serve_options.py
+@@ -24,7 +24,7 @@ from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+ # (QwenTargetDimensions::maximumContextTokens(), as the engine's families
+ # command reports it), YaRN's window of the Qwen targets. The engine refuses
+ # more than the model's own.
+-MAX_YARN_CONTEXT_TOKENS = 1010000
++MAX_YARN_CONTEXT_TOKENS = 1048576
+ # The suffixes of a --max-context: K, 1024 tokens, and M, a million.
+ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
+ # The spacing --cache-history-spacing takes, in tokens: sparse history's by
+@@ -109,7 +109,7 @@ def parse_max_context(value):
+     tokens = _token_count(normalized)
+     if not 1 <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+         raise argparse.ArgumentTypeError(
+-            "must be 'auto' or a token count up to 1010000, such as 100K or 1M "
++            "must be 'auto' or a token count up to 1048576, such as 100K or 1M "
+             "(K = 1024 tokens, M = 1000000 tokens)"
+         )
+     return tokens
+@@ -121,7 +121,7 @@ def parse_cache_history_spacing(value):
+     tokens = _token_count(value.strip().upper())
+     if not MIN_CACHE_HISTORY_SPACING <= tokens <= MAX_YARN_CONTEXT_TOKENS:
+         raise argparse.ArgumentTypeError(
+-            "must be a token count from 4K up to 1010000, such as 8K or 16K "
++            "must be a token count from 4K up to 1048576, such as 8K or 16K "
+             "(K = 1024 tokens)"
+         )
+     return tokens
+@@ -592,7 +592,7 @@ SERVE_OPTIONS = (
+             default=None,
+             metavar="TOKENS",
+             help="context token limit, e.g. 100K or 1M (K = 1024 tokens, M = "
+-            "1000000 tokens), up to the model's limit, at most 1010000; past its "
++            "1000000 tokens), up to the model's limit, at most 1048576; past its "
+             "native window a model with YaRN turns it on, which is static and "
+             "changes answers at every length, so pass more than the native "
+             "window only when a request needs it (default: auto, the native "
+diff --git a/runtime/metal/kernels/common/prefill_int8_group.h b/runtime/metal/kernels/common/prefill_int8_group.h
+new file mode 100644
+index 0000000..09fa354
+--- /dev/null
++++ b/runtime/metal/kernels/common/prefill_int8_group.h
+@@ -0,0 +1,26 @@
++#pragma once
++#include "metal/abi/Gguf.h"
++#include "metal/kernels/common/int8_activations.h"
++
++// The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
++// c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
++inline uint prefill_int8_position(uint slot) {
++  const uint c = slot >> 3, u = slot & 7;
++  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
++}
++
++// One SIMD group encodes a row's 64 consecutive bf16 values.
++inline void write_prefill_int8_group(bfloat b0, bfloat b1, device char *codes, device float2 *scales,
++                                     ulong at, uint g, uint row, uint storage_rows, uint lane) {
++  const float x0 = float(b0), x1 = float(b1);
++  const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
++  const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
++  const uint position = prefill_int8_position(quant_slot(lane));
++  codes[at + position] = char(q0);
++  codes[at + 32 + position] = char(q1);
++  const int sum = simd_sum(q0 + q1);
++  const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
++  if (lane != 0) return;
++  ((device uint2 *)scales)[ulong(g) * storage_rows + row] =
++      uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
++}
+diff --git a/runtime/metal/kernels/decode/draft_causal.metal b/runtime/metal/kernels/decode/draft_causal.metal
+new file mode 100644
+index 0000000..1e1dcd3
+--- /dev/null
++++ b/runtime/metal/kernels/decode/draft_causal.metal
+@@ -0,0 +1,7 @@
++// Qwen4 uses causal attention with 16 query heads and two KV heads.
++#define SPLASH_CAUSAL_DRAFT_KERNEL 1
++#define draft_attention_qkv draft_attention_qkv_causal
++#define draft_attention_bf16_split draft_attention_bf16_split_causal
++#define draft_attention_bf16_reduce draft_attention_bf16_reduce_causal
++#define draft_context_kv_commit draft_context_kv_commit_causal
++#include "draft.metal"
+diff --git a/runtime/metal/kernels/prefill/draft_context_causal.metal b/runtime/metal/kernels/prefill/draft_context_causal.metal
+new file mode 100644
+index 0000000..87b6c52
+--- /dev/null
++++ b/runtime/metal/kernels/prefill/draft_context_causal.metal
+@@ -0,0 +1,4 @@
++// Qwen4 uses causal attention with 16 query heads and two KV heads.
++#define SPLASH_CAUSAL_DRAFT_KERNEL 1
++#define prefill_draft_context_kv prefill_draft_context_kv_causal
++#include "draft_context.metal"
+diff --git a/runtime/metal/kernels/prefill/moe_gate_up_quant.metal b/runtime/metal/kernels/prefill/moe_gate_up_quant.metal
+new file mode 100644
+index 0000000..31b25b4
+--- /dev/null
++++ b/runtime/metal/kernels/prefill/moe_gate_up_quant.metal
+@@ -0,0 +1,40 @@
++#include "metal/kernels/common/prefill_int8_group.h"
++#include "metal/kernels/common/gguf_prefill_int8_tile.h"
++#include "metal/kernels/common/moe_expert_slab.h"
++
++kernel void moe_expert_int8_af4g64_gate_up_quant(
++    device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
++    device const MoeTileDescriptor *tiles [[buffer(2)]], device const uint *count [[buffer(3)]],
++    device uchar *gw0 [[buffer(4)]], device uchar *gw1 [[buffer(5)]], device uchar *gmeta [[buffer(6)]],
++    device uchar *uw0 [[buffer(7)]], device uchar *uw1 [[buffer(8)]], device uchar *umeta [[buffer(9)]],
++    device char *downCodes [[buffer(10)]], device float2 *downScales [[buffer(11)]],
++    device const uint *slots [[buffer(12)]], device const float *expertScales [[buffer(13)]],
++    constant MoeInt8ExpertParams &p [[buffer(14)]], constant ulong *chunks [[buffer(15)]],
++    uint2 xy [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
++    ushort sg [[simdgroup_index_in_threadgroup]]) {
++  // Two SIMD groups per projection compute the same 32-by-64 tile. Each
++  // projection rounds to BF16 before SwiGLU, as in the separate passes.
++  if (xy.y >= *count) return;
++  const MoeTileDescriptor t = tiles[xy.y];
++  const uint projection = sg / GGUF_PREFILL_INT8_SIMDGROUPS;
++  const MoeGgufSegment segment = moe_gguf_segment<1>(
++      t.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format, slots, chunks,
++      p.floor_slots, p.chunk_slots, projection, projection ? uw0 : gw0, projection ? uw1 : gw1,
++      projection ? umeta : gmeta);
++  threadgroup bfloat gate[GGUF_PREFILL_INT8_ROWS * GGUF_TILE_COLUMNS];
++  threadgroup bfloat up[GGUF_PREFILL_INT8_ROWS * GGUF_TILE_COLUMNS];
++  prefill_int8_tile<GGUF_FMT_AF4G64, EpNone, true>(
++      codes + ulong(t.first_row) * p.input_size, scales + t.first_row, segment.w0, segment.w1, segment.meta,
++      projection ? up : gate, nullptr, {p.input_size, t.rows, p.routes, GGUF_TILE_COLUMNS, 0, p.input_size},
++      uint2(xy.x, 0), lane, sg % GGUF_PREFILL_INT8_SIMDGROUPS,
++      moe_expert_scale(expertScales, t.expert, p.experts, projection));
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  for (uint r = sg; r < t.rows; r += 2 * GGUF_PREFILL_INT8_SIMDGROUPS) {
++    const uint j = r * GGUF_TILE_COLUMNS + lane;
++    const bfloat a = bfloat(float(up[j]) * splash_silu(float(gate[j])));
++    const bfloat b = bfloat(float(up[j + 32]) * splash_silu(float(gate[j + 32])));
++    const uint row = t.first_row + r;
++    write_prefill_int8_group(a, b, downCodes, downScales, ulong(row) * p.output_size + xy.x * GGUF_TILE_COLUMNS,
++                             xy.x, row, p.routes, lane);
++  }
++}
