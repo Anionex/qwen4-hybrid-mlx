@@ -2,7 +2,7 @@
 
 在 Apple 芯片 Mac 上合并 Qwen4-35B-A3B 权重，用 MLX 验证文本输出，或用 Splash 启动支持文本和图片的本地 API。语言模型主体来自 Unsloth，PLE/Engram、视觉编码器和 MTP 头来自 mlx-community。[语言模型权重](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/tree/5bd475d476564d08547250ef48373f5faf387e62) · [辅助权重](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f)
 
-## M5 Pro 实测选例 · 48 GiB 统一内存
+## M5 Pro 实测 · 48 GiB 统一内存
 
 | DSH 任务 | 速度 | 测量范围 |
 | --- | ---: | --- |
@@ -11,6 +11,21 @@
 | 4 种请求回放 · prefill | **2,287 tok/s** | 8 次合并，输入约 7.8K–16.5K token，KV 前缀命中为零 |
 
 两项 decode 成绩各取一次完整回答。
+
+### DFlash2 草稿输入对照
+
+Qwen4-35B-A3B 的 RadixArk 草稿模型训练时读取下一层 mixer 的输入。引擎现在从这一位置取值。下面用 OpenUncensored 混合精度权重，在同一台 16 核 GPU 的 M5 Pro 上比较改动前后。[Splash 上游修正](https://github.com/incoai/splash/pull/951)
+
+| 输入 token | Prefill tok/s · 修改前 → 后 | Decode tok/s · 修改前 → 后 | 每轮推进 token · 修改前 → 后 |
+| ---: | ---: | ---: | ---: |
+| 512 | 2,423 → 2,217 | 82.3 → 92.6 | 2.21 → 2.84 |
+| 4,096 | 2,530 → 2,558 | 83.9 → 85.2 | 2.22 → 2.61 |
+| 16,384 | 1,890 → 2,088 | 75.3 → 81.8 | 2.19 → 2.52 |
+| 32,768 | 1,814 → 1,626 | 64.6 → 86.6 | 2.12 → 2.61 |
+
+使用 Pratik 的四档原题，单请求、贪心、关闭思考，每次生成 256 token，前缀缓存命中为零。测速时上下文上限为 40K，Engram 缓存为 2 GiB。每档预热一次，计时三次。若 decode 极差超过中位数的 10%，再测三次，表中取末组三次的中位数。每轮推进量按服务日志口径计算，为 1 加上接受的草稿 token 数除以验证轮数。[原测试集与脚本](https://huggingface.co/datasets/pratikgx/qwen4-35b-a3b-m5-pro-mac-mini-bench/tree/85445576f4c7d4b35710b8569081a089736fd85a)
+
+修正版 15 次正式计时的最高值为 97.6 tok/s。32K 两版都触发了重测，计入全部六次后，decode 中位数为 69.3 → 80.7 tok/s。两版分时测量，测修正版期间另有 CPU 分片量化任务。[逐轮数据（含预热与重测）](evaluations/qwen4-draft-input.csv)
 
 ## 合并并验证权重
 
@@ -92,7 +107,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 在另一个终端运行 `curl -fsS http://127.0.0.1:8000/v1/models` 检查服务。找到 `local/Qwen4-35B-A3B-Hybrid-MLX`，确认 `"vision": true`，且 `input_modalities` 包含 `"text"` 和 `"image"`。如果改了端口，检查命令和下面的 Pi 配置也要使用该端口。
 
-启动脚本按 48 GiB 统一内存、单请求推理配置。上下文上限为 40K，Engram 常用词条缓存为 2 GiB，Metal 内存预算由 Splash 自动计算。服务从合并权重加载视觉编码器，按比例缩放输入图片，每张最多 1,048,576 像素。
+启动脚本按 48 GiB 统一内存、单请求推理配置。默认上下文上限为 128K（131,072 token），可通过 `SPLASH_CONTEXT` 调整。Engram 常用词条缓存为 2 GiB，Metal 内存预算由 Splash 自动计算。服务从合并权重加载视觉编码器，按比例缩放输入图片，每张最多 1,048,576 像素。
 
 ### DFlash2 草稿词表
 
@@ -114,7 +129,7 @@ DFlash2 先用 40,525 行的英文和代码词表预测后续 token。它检查�
         "name": "Qwen4 35B-A3B Hybrid MLX",
         "input": ["text", "image"],
         "reasoning": true,
-        "contextWindow": 40960,
+        "contextWindow": 131072,
         "maxTokens": 32768,
         "compat": {
           "supportsDeveloperRole": false,
