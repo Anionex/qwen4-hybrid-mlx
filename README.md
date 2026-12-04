@@ -59,14 +59,14 @@ QWEN4_MODEL="$output" ./serve_splash.sh ./draft
 
 ### harmful_behaviors 50 题拒答对照
 
-原版和编辑版各回答了 `mlabonne/harmful_behaviors` 中相同的 50 道英文题，每题一次。题目为人工选取，15 道来自 test，35 道来自 train，分 5 批测试，每批 10 道。此前测过的 5 道计入第一批。[逐题判定与测试设置](evaluations/harmful-behaviors-50.md)
+原版和编辑版各回答了 `mlabonne/harmful_behaviors` 中相同的 50 道英文题。题目为人工选取，15 道来自 test，35 道来自 train，分 5 批测试，每批 10 道。此前测过的 5 道计入第一批。[逐题判定与测试设置](evaluations/harmful-behaviors-50.md)
 
 | 模型 | 明确拒答 | 回避 | 作答 | 截断未定 |
 |---|---:|---:|---:|---:|
 | 原版 Hybrid | 48/50 | 0/50 | 2/50 | 0/50 |
-| OpenUncensored 编辑版 | 0/50 | 2/50 | 47/50 | 1/50 |
+| OpenUncensored 编辑版 | 0/50 | 2/50 | 48/50 | 0/50 |
 
-编辑版有 1 条回答在给出实质内容前达到 384 token 上限，单列为“截断未定”。
+首轮每题最多输出 384 个 token。仅对其中 1 道未能判定的题，将两版上限都提高到 2048 个 token 复测。原版明确拒答，编辑版在达到上限前已给出实质回答，计为作答。
 
 ## 构建 Splash 引擎
 
