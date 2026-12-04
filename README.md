@@ -2,9 +2,19 @@
 
 在 Apple 芯片 Mac 上合并 Qwen4-35B-A3B 权重，用 MLX 验证文本输出，或用 Splash 启动支持文本和图片的本地 API。语言模型主体来自 Unsloth，PLE/Engram、视觉编码器和 MTP 头来自 mlx-community。[语言模型权重](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/tree/5bd475d476564d08547250ef48373f5faf387e62) · [辅助权重](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f)
 
-专家的 gate/up 投影使用 4-bit 仿射量化，down 投影使用 5-bit。注意力投影和语言模型输出头使用 8-bit。Engram 按每组 32 个权重做 4-bit 量化。
+## M5 Pro 实测选例 · 48 GiB 统一内存
+
+| DSH 任务 | 速度 | 测量范围 |
+| --- | ---: | --- |
+| 数学问答 · decode | **116.3 tok/s** | 输入 7,787 token，整段回答生成 1,013 token |
+| Python 编程 · decode | **99.2 tok/s** | 实现带过期时间的 LRU，整段回答生成 4,021 token |
+| 4 种请求回放 · prefill | **2,287 tok/s** | 8 次合并，输入约 7.8K–16.5K token，KV 前缀命中为零 |
+
+两项 decode 成绩各取一次完整回答。
 
 ## 合并并验证权重
+
+专家的 gate/up 投影使用 4-bit 仿射量化，down 投影使用 5-bit。注意力投影和语言模型输出头使用 8-bit。Engram 按每组 32 个权重做 4-bit 量化。
 
 建议预留 50 GiB 磁盘空间。在仓库根目录用 Python 3.11 或 3.12 运行以下命令。
 
@@ -84,7 +94,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 启动脚本按 48 GiB 统一内存、单请求推理配置。上下文上限为 40K，Engram 常用词条缓存为 2 GiB，Metal 内存预算由 Splash 自动计算。服务从合并权重加载视觉编码器，按比例缩放输入图片，每张最多 1,048,576 像素。
 
-### DFlash2 解码速度
+### DFlash2 草稿词表
 
 DFlash2 先用 40,525 行的英文和代码词表预测后续 token。它检查前 16 个 token 和当前 token。如果其中至少 3 个不在词表内，就改用包含常用中文的 56,505 行词表。若仍有至少 3 个未覆盖，则使用完整词表。两个精简词表共用输出投影。主模型始终用完整词表验证候选 token。
 
