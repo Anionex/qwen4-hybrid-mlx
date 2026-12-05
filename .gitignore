@@ -10,3 +10,4 @@ native-mtp/build/
 *.npz
 draft/
 *.dylib
+weights-bf16-direct/

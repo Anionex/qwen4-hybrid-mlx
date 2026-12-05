@@ -95,7 +95,16 @@ def edit_matrix(target, expert):
     return tuple(np.asarray(array).tobytes() for array in arrays)
 
 
-def convert(source, edit, output):
+def write_local_edits(stage, plan):
+    for target in plan:
+        name, parts = target[0], target[-1]
+        print(f"Editing {name}", flush=True)
+        for expert in range(parts[0].experts):
+            for part, data in zip(parts, edit_matrix(target, expert)):
+                part.write(stage, expert, data)
+
+
+def convert(source, edit, output, write_tensors=write_local_edits):
     mx.set_default_device(mx.cpu)
     plan = targets(source, edit)
     if output is None:
@@ -140,12 +149,7 @@ def convert(source, edit, output):
                     raise OSError(ctypes.get_errno(), "APFS clonefile failed", str(path))
             else:
                 shutil.copyfile(path, dst)
-        for target in plan:
-            name, parts = target[0], target[-1]
-            print(f"Editing {name}", flush=True)
-            for expert in range(parts[0].experts):
-                for part, data in zip(parts, edit_matrix(target, expert)):
-                    part.write(stage, expert, data)
+        write_tensors(stage, plan)
         # Darwin RENAME_EXCL also protects against another writer finishing first.
         if libc.renamex_np(os.fsencode(stage), os.fsencode(output), 4):
             raise OSError(ctypes.get_errno(), "Could not publish new copy", str(output))

@@ -86,6 +86,8 @@ python edit_openuncensored.py --model "$model" --edit cache/openuncensored/edit.
 QWEN4_MODEL="$output" ./serve_splash.sh ./draft
 ```
 
+实验中另从已编辑的 BF16 直接量化了同一组 78 个张量。在 545,792 个抽样权重值上，相对 L2 误差从 5.475% 降到 4.005%。这份副本的推理对照尚未完成。[直量版复现步骤及 MLX、GGUF 无编辑对照](evaluations/quantization/README.md)
+
 ### harmful_behaviors 50 题拒答对照
 
 原版和编辑版各回答了 `mlabonne/harmful_behaviors` 中相同的 50 道英文题。题目为人工选取，15 道来自 test，35 道来自 train，分 5 批测试，每批 10 道。此前测过的 5 道计入第一批。[逐题判定与测试设置](evaluations/harmful-behaviors-50.md)

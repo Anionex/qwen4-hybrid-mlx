@@ -1,0 +1,210 @@
+[
+  {
+    "layer": 12,
+    "category": "routed",
+    "expert": 67,
+    "row": 101,
+    "bits": 5,
+    "groups": 128,
+    "equal_input_distinct_code_groups": 5,
+    "strict_order_inversion_groups": 4,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 102,
+      "input_columns": [
+        434,
+        426
+      ],
+      "value": -0.00579833984375,
+      "codes": [
+        17,
+        16
+      ]
+    },
+    "bfloat16_byte_exact_groups": 1,
+    "float16_byte_exact_groups": 1,
+    "float32_byte_exact_groups": 1
+  },
+  {
+    "layer": 12,
+    "category": "shared",
+    "expert": 0,
+    "row": 101,
+    "bits": 8,
+    "groups": 128,
+    "equal_input_distinct_code_groups": 11,
+    "strict_order_inversion_groups": 3,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 101,
+      "input_columns": [
+        257,
+        311
+      ],
+      "value": 0.0235595703125,
+      "codes": [
+        219,
+        218
+      ]
+    },
+    "bfloat16_byte_exact_groups": 0,
+    "float16_byte_exact_groups": 0,
+    "float32_byte_exact_groups": 0
+  },
+  {
+    "layer": 12,
+    "category": "linear",
+    "expert": 0,
+    "row": 101,
+    "bits": 8,
+    "groups": 1024,
+    "equal_input_distinct_code_groups": 145,
+    "strict_order_inversion_groups": 35,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 101,
+      "input_columns": [
+        1862,
+        1871
+      ],
+      "value": 0.002532958984375,
+      "codes": [
+        176,
+        175
+      ]
+    },
+    "bfloat16_byte_exact_groups": 2,
+    "float16_byte_exact_groups": 2,
+    "float32_byte_exact_groups": 2
+  },
+  {
+    "layer": 23,
+    "category": "attention",
+    "expert": 0,
+    "row": 1501,
+    "bits": 8,
+    "groups": 1024,
+    "equal_input_distinct_code_groups": 145,
+    "strict_order_inversion_groups": 40,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 1501,
+      "input_columns": [
+        231,
+        213
+      ],
+      "value": -0.0113525390625,
+      "codes": [
+        70,
+        71
+      ]
+    },
+    "bfloat16_byte_exact_groups": 0,
+    "float16_byte_exact_groups": 0,
+    "float32_byte_exact_groups": 0
+  },
+  {
+    "layer": 25,
+    "category": "routed",
+    "expert": 193,
+    "row": 1727,
+    "bits": 5,
+    "groups": 128,
+    "equal_input_distinct_code_groups": 2,
+    "strict_order_inversion_groups": 11,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 1731,
+      "input_columns": [
+        480,
+        455
+      ],
+      "value": 0.0089111328125,
+      "codes": [
+        21,
+        22
+      ]
+    },
+    "bfloat16_byte_exact_groups": 0,
+    "float16_byte_exact_groups": 0,
+    "float32_byte_exact_groups": 0
+  },
+  {
+    "layer": 25,
+    "category": "shared",
+    "expert": 0,
+    "row": 1727,
+    "bits": 8,
+    "groups": 128,
+    "equal_input_distinct_code_groups": 14,
+    "strict_order_inversion_groups": 1,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 1727,
+      "input_columns": [
+        293,
+        306
+      ],
+      "value": -0.02783203125,
+      "codes": [
+        63,
+        62
+      ]
+    },
+    "bfloat16_byte_exact_groups": 0,
+    "float16_byte_exact_groups": 0,
+    "float32_byte_exact_groups": 0
+  },
+  {
+    "layer": 25,
+    "category": "linear",
+    "expert": 0,
+    "row": 1727,
+    "bits": 8,
+    "groups": 1024,
+    "equal_input_distinct_code_groups": 163,
+    "strict_order_inversion_groups": 130,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 1727,
+      "input_columns": [
+        860,
+        886
+      ],
+      "value": -0.00099945068359375,
+      "codes": [
+        92,
+        93
+      ]
+    },
+    "bfloat16_byte_exact_groups": 1,
+    "float16_byte_exact_groups": 1,
+    "float32_byte_exact_groups": 1
+  },
+  {
+    "layer": 31,
+    "category": "attention",
+    "expert": 0,
+    "row": 1777,
+    "bits": 8,
+    "groups": 1024,
+    "equal_input_distinct_code_groups": 153,
+    "strict_order_inversion_groups": 66,
+    "donor_matches_local": true,
+    "example": {
+      "output_row": 1777,
+      "input_columns": [
+        1409,
+        1433
+      ],
+      "value": -0.0220947265625,
+      "codes": [
+        100,
+        101
+      ]
+    },
+    "bfloat16_byte_exact_groups": 0,
+    "float16_byte_exact_groups": 0,
+    "float32_byte_exact_groups": 0
+  }
+]

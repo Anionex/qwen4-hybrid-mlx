@@ -1,0 +1,88 @@
+[
+  {
+    "name": "blk.1.ffn_down_shexp.weight",
+    "source_key": "model.language_model.layers.1.mlp.shared_expert.down_proj.weight",
+    "layout": [
+      512,
+      2048
+    ],
+    "quant_type": "q8_0",
+    "experts": "all",
+    "bytes": 1114112,
+    "source_bytes": 2097152,
+    "samebytes": 1114112,
+    "sameblocks": 32768,
+    "blocks": 32768,
+    "sha256": {
+      "source": "3828f9030ee8b3d27e2bf2f3ca1d85c69acea62c14897ae6f88c0e27b3312347",
+      "reference": "eb02bcdc6f13af90fc7b74ca4746aa843666c352b5c9f4435b69645543a59c0e",
+      "computed": "eb02bcdc6f13af90fc7b74ca4746aa843666c352b5c9f4435b69645543a59c0e"
+    }
+  },
+  {
+    "name": "blk.3.attn_output.weight",
+    "source_key": "model.language_model.layers.3.self_attn.o_proj.weight",
+    "layout": [
+      4096,
+      2048
+    ],
+    "quant_type": "q8_0",
+    "experts": "all",
+    "bytes": 8912896,
+    "source_bytes": 16777216,
+    "samebytes": 8912896,
+    "sameblocks": 262144,
+    "blocks": 262144,
+    "sha256": {
+      "source": "3814b79ed55f1444c977372888e7a6dd91064337c3ec27fd08685fe765a7b91b",
+      "reference": "31117152383e39bbe05dcf27bc2e217d1e26af5c29482e0aa66ae8e1551d6730",
+      "computed": "31117152383e39bbe05dcf27bc2e217d1e26af5c29482e0aa66ae8e1551d6730"
+    }
+  },
+  {
+    "name": "blk.1.ffn_down_exps.weight",
+    "source_key": "model.language_model.layers.1.mlp.experts.down_proj",
+    "layout": [
+      512,
+      2048,
+      256
+    ],
+    "quant_type": "q5_K",
+    "experts": "all",
+    "bytes": 184549376,
+    "source_bytes": 536870912,
+    "samebytes": 177746817,
+    "sameblocks": 710742,
+    "blocks": 1048576,
+    "sha256": {
+      "source": "0915f696c355ef834d1aa2e6619ed6466d97c1d34a2caa8fcc43ec4592bf73f7",
+      "reference": "326034104a2990dd1e1a111a2dbbb4aeeda50ed9a9a6945fc537dda273e8bf40",
+      "computed": "2979f075398bdde159568e9853c3e0b1eb68f9654671c5a9045a1e465abd89ab"
+    }
+  },
+  {
+    "name": "blk.10.ffn_gate_exps.weight",
+    "source_key": "model.language_model.layers.10.mlp.experts.gate_up_proj",
+    "layout": [
+      2048,
+      512,
+      256
+    ],
+    "quant_type": "q4_K",
+    "experts": [
+      0,
+      67,
+      255
+    ],
+    "bytes": 1769472,
+    "source_bytes": 6291456,
+    "samebytes": 1296226,
+    "sameblocks": 1484,
+    "blocks": 12288,
+    "sha256": {
+      "source": "e30e0206ccec1b9a199a2c457ef4d57cd2ed6397961c113310403f35a3f30676",
+      "reference": "ceaf0179df39a5f5fb49cb556027692c2f5113d453fcb383fbf54cf8e8220011",
+      "computed": "d214728d4d78aaf89b76f9c5bd19382abc460a64672355e192f4bf56e5e4acf0"
+    }
+  }
+]

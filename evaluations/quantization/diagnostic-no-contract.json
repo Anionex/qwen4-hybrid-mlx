@@ -1,0 +1,56 @@
+[
+  {
+    "name": "blk.1.ffn_down_exps.weight",
+    "expert": 67,
+    "variant": "official",
+    "same_blocks": 3132,
+    "blocks": 4096,
+    "same_bytes": 705318,
+    "bytes": 720896
+  },
+  {
+    "name": "blk.1.ffn_down_exps.weight",
+    "expert": 67,
+    "variant": "no-imatrix",
+    "same_blocks": 0,
+    "blocks": 4096,
+    "same_bytes": 447980,
+    "bytes": 720896
+  },
+  {
+    "name": "blk.1.ffn_down_exps.weight",
+    "expert": 67,
+    "variant": "raw-sum2",
+    "same_blocks": 3134,
+    "blocks": 4096,
+    "same_bytes": 705274,
+    "bytes": 720896
+  },
+  {
+    "name": "blk.10.ffn_gate_exps.weight",
+    "expert": 67,
+    "variant": "official",
+    "same_blocks": 488,
+    "blocks": 4096,
+    "same_bytes": 427552,
+    "bytes": 589824
+  },
+  {
+    "name": "blk.10.ffn_gate_exps.weight",
+    "expert": 67,
+    "variant": "no-imatrix",
+    "same_blocks": 0,
+    "blocks": 4096,
+    "same_bytes": 371850,
+    "bytes": 589824
+  },
+  {
+    "name": "blk.10.ffn_gate_exps.weight",
+    "expert": 67,
+    "variant": "raw-sum2",
+    "same_blocks": 487,
+    "blocks": 4096,
+    "same_bytes": 427520,
+    "bytes": 589824
+  }
+]
