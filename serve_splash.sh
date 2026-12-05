@@ -5,6 +5,12 @@ draft=${1:?"supply the local RadixArk DFlash2 directory"}
 draft=$(cd "$draft" && pwd)
 export SPLASH_DATA_DIR=${SPLASH_DATA_DIR:-"$root/splash-data"}
 export SPLASH_QWEN4_SHADER_DIR="$root/decode-profile/strata-mapped/shaders"
+# 57,329 tokens fit alongside the resident table on the tested 48 GiB M5 Pro.
+case "${QWEN4_ENGRAM_RESIDENT:-0}" in
+  0) ple_memory=2G; default_context=128K ;;
+  1) ple_memory=off; default_context=57329 ;;
+  *) echo "QWEN4_ENGRAM_RESIDENT must be 0 or 1" >&2; exit 2 ;;
+esac
 view=$(python "$root/tokenizer_view.py")
 cd "$root/splash-subset"
 binary="$PWD/build/splash-strata-served-qsa"
@@ -27,6 +33,6 @@ PY
 )
 exec python -m server.server "$bundle" --model local/Qwen4-35B-A3B-Hybrid-MLX \
   --host 127.0.0.1 --port "${PORT:-8000}" --binary "$binary" \
-  --max-memory "${SPLASH_MEMORY:-auto}" --max-context "${SPLASH_CONTEXT:-128K}" --max-image-pixels 1048576 \
-  --expert-memory off --idle-release off --ple-memory 2G --max-concurrent-requests 1 \
+  --max-memory "${SPLASH_MEMORY:-auto}" --max-context "${SPLASH_CONTEXT:-$default_context}" --max-image-pixels 1048576 \
+  --expert-memory off --idle-release off --ple-memory "$ple_memory" --max-concurrent-requests 1 \
   --verify-rows auto --no-webui --disable-ane --max-cache-disk 0 --max-cache-disk-writes 0
