@@ -2,7 +2,7 @@
 
 在 Apple 芯片 Mac 上合并 Qwen4-35B-A3B 权重，用 MLX 验证文本输出，或用 Splash 启动支持文本和图片的本地 API。语言模型主体来自 Unsloth，PLE/Engram、视觉编码器和 MTP 头来自 mlx-community。[语言模型权重](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/tree/5bd475d476564d08547250ef48373f5faf387e62) · [辅助权重](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f)
 
-默认推理引擎使用修正草稿输入的 DFlash2，专家常驻，Engram 缓存为 2 GiB，上下文为 128K。可切换到 [Engram 全表常驻](#engram-全表常驻)，用更多统一内存减少按需读取。下文的 Pi 日常配置使用 `xhigh`，同时支持文字和图片。
+默认推理引擎使用修正草稿输入的 DFlash2，专家常驻，Engram 缓存为 2 GiB，上下文为 128K。可切换到 [Engram 全表常驻](#engram-全表常驻)，用更多统一内存减少按需读取。也可启用 [NVFP4 KV 缓存](#nvfp4-kv-缓存)。在本机接近 128K 时，推理进程峰值约少 0.58 GiB，合并 decode 慢 1.3%。下文的 Pi 日常配置使用 `xhigh`，同时支持文字和图片。
 
 ## M5 Pro 实测 · 48 GiB 统一内存
 
@@ -101,15 +101,18 @@ QWEN4_MODEL="$output" ./serve_splash.sh ./draft
 
 ## 构建 Splash 引擎
 
-需要 macOS 26.4 或更高版本、Xcode 和 Metal Toolchain。先从下面指定的 Splash 提交编译基础 Metal 库，再应用 `splash.patch`。补丁修改了权重加载、专家与注意力计算、Metal 算子、模型安装和服务选项。本项目的 C++ 实现、Metal 源码和草稿词表放在 `mixed-prefill/` 和 `decode-profile/` 中。
+需要 macOS 26.4 或更高版本、Xcode 和 Metal Toolchain。先从下面指定的 Splash 提交编译基础 Metal 库，再依次应用 `splash.patch` 和 `nvfp4.patch`。补丁修改了权重加载、专家与注意力计算、Metal 算子、模型安装和服务选项。本项目的 C++ 实现、Metal 源码和草稿词表放在 `mixed-prefill/` 和 `decode-profile/` 中。
 
 ```sh
 git clone https://github.com/incoai/splash.git splash-subset
 git -C splash-subset checkout 150a5c52b1a89f6ed398ca2079a477daf7ca993f
 make -C splash-subset -j2 build/splash.metallib build/host-step.metallib
 git -C splash-subset apply ../splash.patch
+git -C splash-subset apply ../nvfp4.patch
 python build_splash.py
 ```
+
+已有旧版构建且已经应用过 `splash.patch` 时，更新本仓库后只需在根目录运行 `git -C splash-subset apply ../nvfp4.patch`，然后运行 `python build_splash.py`。可继续使用原来的权重和草稿模型。
 
 ## 启动本地 API
 
@@ -168,7 +171,30 @@ QWEN4_ENGRAM_RESIDENT=1 ./serve_splash.sh ./draft
 
 两轮使用独立的前缀缓存键。第一轮结束后引擎保留了 4,095 个缓存页，第二轮结束后共保留 8,190 个，所以第二轮的 KV 池覆盖两条请求。引擎峰值取服务进程启动以来的计数。macOS 占用取推理工作进程的 physical footprint，每 0.25 秒采样一次；KV 池包含在引擎内存中。两轮结束时系统内存压力均为 normal。重复长输入用于测容量和吞吐，Pi 自然对话的速度见上表。[128K 两轮原始计时和内存字节数](evaluations/engram-128k.csv)
 
-**NVFP4 KV 原型。** 用独立 Metal 程序给 10 层 QSA 分配 131,072 个位置，保留相同的索引。MLX 实际分配的缓冲区从 INT8 的 1,380 MiB 降至 NVFP4 的 800 MiB，每条满窗序列节省 580 MiB（42.0%）。从中读取 64 个选定页做单层注意力，耗时中位数为 0.372 → 0.356 ms；写入单层单个 K 或 V 张量，2,048 行为 0.341 → 0.178 ms，8,192 行为 0.383 → 0.375 ms。各格式独立进程、同序输入，计时含提交与同步。NVFP4 尚未接入 Splash 的整条推理路径，上一表中的服务速度全部来自 INT8。[128K 算子测量](evaluations/kv-layout-128k.csv)
+### NVFP4 KV 缓存
+
+默认使用 INT8。需要给长上下文腾出内存时，可以在启动服务时启用 NVFP4：
+
+```sh
+QWEN4_KV_FORMAT=nvfp4 ./serve_splash.sh ./draft
+```
+
+服务就绪后，`curl -fsS http://127.0.0.1:8000/status | jq -r '.identity.kv.format'` 应返回 `nvfp4`。下次启动时省略环境变量，或设为 `QWEN4_KV_FORMAT=int8`，即可切回。
+
+Qwen4 的 10 个稀疏注意力层针对 NVFP4 主 KV 缓存做过训练。本实现将 K、V 每 16 个值编码为 E2M1，共享一个 E4M3 缩放因子，沿用 Splash 的索引缓存。vLLM 配方单独使用 FP8 索引。本实现的全局缩放系数为 1，尚未与训练实现逐项核对。这组测速没有评估长文本回答质量。[vLLM 模型说明](https://vllm.ai/blog/2026-12-04-qwen4-35b-a3b) · [vLLM 部署配方](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
+
+**48 GiB M5 Pro 服务实测。** 使用普通版 Qwen4 Hybrid、DFlash2、2 GiB Engram、128K 窗口，四次独立启动，顺序为 NVFP4、INT8、INT8、NVFP4。近满窗测试输入 130,800 token、生成 256 token；Pi 使用 xhigh，日落解释、合并闭区间、抽红球概率三题各跑两轮。所有请求前缀命中为零。
+
+| 工作负载或指标 | INT8 | NVFP4 | NVFP4 的变化 |
+| --- | ---: | ---: | ---: |
+| 近 128K · 实际分配的 KV 池 | 1,466.25 MiB | 875.00 MiB | 省 591.25 MiB（40.3%） |
+| 近 128K · 推理进程峰值（两轮均值） | 27.09 GiB | 26.51 GiB | 约省 0.58 GiB |
+| 近 128K · prefill | 1,936 tok/s | 1,852 tok/s | −4.3% |
+| 近 128K · decode | 109.8 tok/s | 108.3 tok/s | −1.3% |
+| Pi 三题 · prefill | 2,251 tok/s | 2,209 tok/s | −1.9% |
+| Pi 三题 · decode | 116.5 tok/s | 110.1 tok/s | −5.5% |
+
+KV 池含预热和按块分配的空闲页。进程峰值取 macOS physical footprint，每 0.25 秒采样。吞吐按各阶段总 token 数除以总耗时。两次近满窗 decode 中，INT8 和 NVFP4 各快一次。Pi 两种格式均有 4/6 次超过 100 tok/s。[24 次服务请求明细，含 16K、32K 及 Pi 逐题结果](evaluations/kv-service-ab.csv)
 
 ### DFlash2 草稿词表
 

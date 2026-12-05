@@ -1,0 +1,178 @@
+diff --git a/dev/tests/server/test_serve_options.py b/dev/tests/server/test_serve_options.py
+index 158f75b..7009777 100644
+--- a/dev/tests/server/test_serve_options.py
++++ b/dev/tests/server/test_serve_options.py
+@@ -118,7 +118,7 @@ OPTIONS = {
+         {"original": "original", "auto": "auto"},
+         ("", "q8", "published", "16bit", "bf16"),
+     ),
+-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
++    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"}, ("fp16",)),
+     "--state-format": values(
+         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
+     ),
+diff --git a/runtime/engine/NativeArguments.cpp b/runtime/engine/NativeArguments.cpp
+index 64ca848..f3cfcaa 100644
+--- a/runtime/engine/NativeArguments.cpp
++++ b/runtime/engine/NativeArguments.cpp
+@@ -131,9 +131,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
+     const std::string_view option(argv[next]);
+     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+     if (option == "--kv-format") {
+-      if (value != "int8" && value != "bf16")
+-        throw UsageError("--kv-format requires int8 or bf16");
+-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
++      if (value != "int8" && value != "bf16" && value != "nvfp4")
++        throw UsageError("--kv-format requires int8, bf16 or nvfp4");
++      result.kvFormat = value == "nvfp4" ? kv::Format::Nvfp4 : value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+     } else if (option == "--state-format") {
+       if (value != "fp32" && value != "bf16")
+         throw UsageError("--state-format requires fp32 or bf16");
+diff --git a/runtime/engine/Status.cpp b/runtime/engine/Status.cpp
+index 576c220..0dd07ee 100644
+--- a/runtime/engine/Status.cpp
++++ b/runtime/engine/Status.cpp
+@@ -431,8 +431,8 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
+     w.object("kv", [&] {
+       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
+           .field("format", kv::formatName(kvFormat))
+-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
+-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
++          .field("quantization", kvFormat == kv::Format::Nvfp4 ? "e2m1" : kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
++          .field("scale_type", kvFormat == kv::Format::Nvfp4 ? "e4m3" : kvFormat == kv::Format::Int8 ? "float32" : "none")
+           .field("key_layout", "token_major")
+           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
+     });
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index 76e2423..fe2e5e3 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -338,11 +338,18 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
+ // Metal compiler and use the matching release metallib for the other functions.
+ NSDictionary<NSString *, id<MTLLibrary>> *loadQwen4Shaders(id<MTLDevice> device, const char *directory) {
+     NSMutableDictionary *functions = [NSMutableDictionary new];
++    NSError *headerError = nil;
++    NSString *headerPath = [@(directory) stringByAppendingPathComponent:@"qwen4_nvfp4.h"];
++    NSString *nvfp4 = [NSString stringWithContentsOfFile:headerPath encoding:NSUTF8StringEncoding error:&headerError];
+     for (NSString *name in @[@"hyper_connection.metal", @"moe_gate_up_quant.metal", @"draft_causal.metal", @"draft_context_causal.metal", @"sparse_attention.metal", @"attention_qkv.metal"]) {
+         NSString *file = [@(directory) stringByAppendingPathComponent:name];
+         NSError *error = nil;
+         NSString *source = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:&error];
+         if (!source) throw MetalBackendError(errorDescription(error));
++        if ([source containsString:@"#include \"qwen4_nvfp4.h\""]) {
++            if (!nvfp4) throw MetalBackendError(errorDescription(headerError));
++            source = [source stringByReplacingOccurrencesOfString:@"#include \"qwen4_nvfp4.h\"" withString:nvfp4];
++        }
+         MTLCompileOptions *opts = [MTLCompileOptions new];
+         opts.languageVersion = MTLLanguageVersion4_0;
+         id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
+diff --git a/runtime/ops/AttentionPlanning.hpp b/runtime/ops/AttentionPlanning.hpp
+index 698ca39..2d5a5e6 100644
+--- a/runtime/ops/AttentionPlanning.hpp
++++ b/runtime/ops/AttentionPlanning.hpp
+@@ -23,7 +23,10 @@
+ namespace splash::ops {
+ 
+ // A layout's KV format, as the kernels' names hold it.
+-inline std::string kernelFormat(kv::Layout layout) { return layout.format == kv::Format::BFloat16 ? "bf16" : "q8"; }
++inline std::string kernelFormat(kv::Layout layout) {
++  if (layout.format == kv::Format::Nvfp4) return "nvfp4";
++  return layout.format == kv::Format::BFloat16 ? "bf16" : "q8";
++}
+ 
+ // The workspace of `rows` fused rows' partials and statistics.
+ inline AttentionWorkspace attentionWorkspace(uint64_t rows, uint32_t headDimension) {
+diff --git a/runtime/ops/PagedAttention.cpp b/runtime/ops/PagedAttention.cpp
+index 403f4d0..909616b 100644
+--- a/runtime/ops/PagedAttention.cpp
++++ b/runtime/ops/PagedAttention.cpp
+@@ -91,6 +91,8 @@ std::string_view commitSuffix(kv::Layout layout) {
+ // compile a layer's variant.
+ const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layout,
+                                            AttentionVariant variant = {}) {
++  if (layout.format == kv::Format::Nvfp4 && queryHeads != 16)
++    throw std::invalid_argument("NVFP4 attention requires the Qwen4 16-query-head geometry");
+   static_cast<void>(commitSuffix(layout));
+   for (const CompiledAttention &compiled : kCompiledAttention) {
+     if (compiled.queryHeads != queryHeads || compiled.reads != layout.reads || !storesLayout(compiled, layout))
+diff --git a/runtime/ops/PagedKv.hpp b/runtime/ops/PagedKv.hpp
+index 69f0373..ac1fe95 100644
+--- a/runtime/ops/PagedKv.hpp
++++ b/runtime/ops/PagedKv.hpp
+@@ -16,14 +16,15 @@ namespace splash::kv {
+ 
+ // Selected once for a runtime and its entire page pool. Weight storage is
+ // independent of the KV format; requests never change it while serving.
+-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
++enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
+ 
+ [[nodiscard]] constexpr bool validFormat(Format format) noexcept {
+-  return format == Format::Int8 || format == Format::BFloat16;
++  return format == Format::Int8 || format == Format::BFloat16 || format == Format::Nvfp4;
+ }
+ 
+ [[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {
+   switch (format) {
++  case Format::Nvfp4: return "nvfp4";
+   case Format::Int8: return "int8";
+   case Format::BFloat16: return "bf16";
+   }
+@@ -32,6 +33,8 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+ 
+ [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
+   switch (format) {
++  case Format::Nvfp4:
++    return valuesTokenMajor ? "nvfp4_e2m1_e4m3_16_token_major" : "invalid";
+   case Format::Int8:
+     return valuesTokenMajor ? "q8s8_f32_scale_per_token_head_k_token_major_v_token_major"
+                             : "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major";
+@@ -196,6 +199,8 @@ struct Layout final {
+   // A window bounds some layers but not all, and a block index lives in a
+   // block's one page, so a windowed layout has none.
+   [[nodiscard]] constexpr bool valid() const noexcept {
++    if (format == Format::Nvfp4 &&
++        (reads != Reads::SelectedBlocks || !valuesTokenMajor || kvHeads != 2 || headDimension != 256 || windowTokens)) return false;
+     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
+            !windowTokens == !windowedLayers &&
+            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
+@@ -255,20 +260,22 @@ struct Layout final {
+     return (windowTokens + kPageTokens - 1) / kPageTokens;
+   }
+   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
+-    return format == Format::Int8 ? headDimension : 0;
++    return format == Format::Nvfp4 ? 16 : format == Format::Int8 ? headDimension : 0;
+   }
+   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
+     return uint64_t{kPageTokens} * kvHeads * headDimension;
+   }
+   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
++    if (format == Format::Nvfp4) return elementsPerLayerPage() / 16;
+     return format == Format::Int8 ? uint64_t{kPageTokens} * kvHeads : 0;
+   }
+   // Keys and values share one data and one scale geometry per layer page.
+   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
++    if (format == Format::Nvfp4) return elementsPerLayerPage() / 2;
+     return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
+   }
+   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
+-    return scalesPerTensorLayerPage() * sizeof(float);
++    return scalesPerTensorLayerPage() * (format == Format::Nvfp4 ? 1 : sizeof(float));
+   }
+   // The K/V bytes of one layer's page; the index bytes are apart.
+   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
+diff --git a/server/serve_options.py b/server/serve_options.py
+index 518ff1b..64f6673 100644
+--- a/server/serve_options.py
++++ b/server/serve_options.py
+@@ -667,9 +667,9 @@ SERVE_OPTIONS = (
+         "--kv-format",
+         "memory",
+         dict(
+-            choices=("int8", "bf16"),
++            choices=("int8", "bf16", "nvfp4"),
+             default="int8",
+-            help="target KV cache storage (default: int8); bf16 uses more memory",
++            help="target KV cache storage (default: int8); Qwen4 supports NVFP4",
+         ),
+         engine=EngineArgument("--kv-format"),
+     ),

@@ -3435,11 +3435,13 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
 // Copies one tensor's rows of the step's tokens (keys or values, both
 // token-major) into the stage, 16 bytes a thread at a time; tokens of a slot
 // past the list's end are zero, so that their products are too.
-template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located>
+#include "qwen4_nvfp4.h"
+constant float nvfp4_levels[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located, bool Nvfp4>
 inline void splash_sparse_gather(
     threadgroup CacheElement *stage, threadgroup const uint *entries,
     threadgroup const SplashKvPage *pages, threadgroup const uint *places,
-    const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, bool values,
+    const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, SplashKvLayer layer, uint head, bool values,
     uint thread_index) {
   constexpr uint D = HeadDim;
   constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
@@ -3450,6 +3452,20 @@ inline void splash_sparse_gather(
     if (entries[slot] != SplashSparseNoEntry) {
       const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
                               token % SplashSparseBlockTokens;
+      if constexpr (Nvfp4) {
+        const Nvfp4HeadPage slab(pages[slot], layer, head);
+        uint part = chunk % RowChunks;
+        device const uchar *row = (values ? slab.values : slab.keys) + page_token * Nvfp4HeadPage::rowBytes;
+        uint bits = reinterpret_cast<device const uint *>(row)[part];
+        uchar scale = (values ? slab.valueScales : slab.keyScales)[page_token * Nvfp4HeadPage::rowScales + part / 2];
+        uint exponent = scale >> 3, mantissa = scale & 7;
+        float factor = exponent ? ldexp(1.0f + float(mantissa) / 8, int(exponent) - 7) : float(mantissa) / 512;
+        for (uint j = 0; j < 8; ++j) {
+          uint code = (bits >> (4 * j)) & 15;
+          stage[token * D + part * 8 + j] = bfloat((code & 8 ? -factor : factor) * nvfp4_levels[code & 7]);
+        }
+        continue;
+      }
       const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
       device const CacheElement *row =
           (values ? tensors.values : tensors.keys) + ulong(page_token) * D;
@@ -3566,7 +3582,7 @@ inline void splash_sparse_softmax_lane(
 // probabilities and values before PV; and PV's reads before the next step's
 // entries and stage.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          typename CacheElement, bool Located = false>
+          typename CacheElement, bool Located, bool Nvfp4>
 inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint active_rows,
@@ -3648,8 +3664,8 @@ inline void splash_sparse_attention_tile(
     if (thread_index == 0)
       atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, false, thread_index);
+    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located, Nvfp4>(scratch.stage, scratch.entries, scratch.pages,
+                                                                      places, addressing, kv, kv_head, false, thread_index);
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
@@ -3677,8 +3693,8 @@ inline void splash_sparse_attention_tile(
 
     // The values replace the keys in the stage while the softmax reads only
     // the scores and scales.
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, true, thread_index);
+    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located, Nvfp4>(scratch.stage, scratch.entries, scratch.pages,
+                                                                      places, addressing, kv, kv_head, true, thread_index);
     for (uint lane = thread_index; lane < M * N / 8; lane += 256)
       splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
@@ -3839,7 +3855,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // a tree's rows that attend through them (ops::AttentionBlocks::rowMasks, a
 // word per row of the command at the tree rows' places); the reduce binds the
 // layout after its output.
-#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
+#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Nvfp4, Located,       \
                           Locations, LocationPages, Places)                    \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
     threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
@@ -3858,7 +3874,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
         lists, counts, sequence.block_stride, sequence.block_list + tile_index, \
         tile.first_position, tile.active_rows, Locations);                     \
     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
-                                 Located>(                                     \
+                                 Located, Nvfp4>(                                     \
         queries + tile.offset,                                                 \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2,          \
                             page_table3, page_table4, page_table5, page_table6, page_table7),                                      \
@@ -3873,7 +3889,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
             : nullptr,                                                         \
         thread_index);
 
-#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
+#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Nvfp4)                \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -3890,14 +3906,14 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant SplashAttentionParams &params [[buffer(16)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false, nullptr,     \
+    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Nvfp4, false, nullptr,     \
                       nullptr, nullptr)                                        \
   }
 
 // The located split binds the lists' locations and their pages after the
 // row masks. The places of a step's blocks take threadgroup memory of their
 // own.
-#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
+#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Nvfp4)        \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -3917,17 +3933,19 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
+    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Nvfp4, true, locations,    \
                       location_pages, places)                                  \
   }
-SPARSE_SPLIT(attention_q8_sparse_kv2_g12, 2, 12, 256, int8_t)
-SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g12, 2, 12, 256, bfloat)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12, 2, 12, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
+SPARSE_SPLIT(attention_q8_sparse_kv2_g12, 2, 12, 256, int8_t, false)
+SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t, false)
+SPARSE_SPLIT(attention_bf16_sparse_kv2_g12, 2, 12, 256, bfloat, false)
+SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat, false)
+SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12, 2, 12, 256, int8_t, false)
+SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t, false)
+SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat, false)
+SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat, false)
+SPARSE_SPLIT(attention_nvfp4_sparse_kv2_g8_vt, 2, 8, 256, bfloat, true)
+SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat, true)
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY

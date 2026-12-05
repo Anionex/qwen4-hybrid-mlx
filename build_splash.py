@@ -1,4 +1,4 @@
-"""Build the DFlash2 text and image engine on Apple Silicon after applying splash.patch."""
+"""Build the DFlash2 text and image engine on Apple Silicon after applying splash.patch and nvfp4.patch."""
 from pathlib import Path
 import subprocess
 import os

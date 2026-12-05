@@ -2613,6 +2613,19 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
 
 
 
+#include "qwen4_nvfp4.h"
+// The unsigned-byte specialization writes packed pairs and one scale per 16 values.
+#define SPLASH_STORE_MAXIMA_uchar(HeadDim) threadgroup float *maxima = nullptr;
+template <>
+inline void splash_store_kv_slot<2, 256, uchar, true>(
+    SplashKvPage page, constant SplashAttentionSequence &sequence, SplashKvLayer kv, threadgroup float *,
+    uint head, uint row, bfloat key, bfloat value, uint dimension, uint simd_lane, uint) {
+  const Nvfp4HeadPage slab(page, kv, head);
+  uint token = (sequence.committed_tokens + row) % SplashKvPageTokens;
+  nvfp4_write(slab.keys, slab.keyScales, token, dimension, simd_lane, float(key));
+  nvfp4_write(slab.values, slab.valueScales, token, dimension, simd_lane, float(value));
+}
+
 // A batched kernel binds a per-lane tensor once per lane
 // (ops::appendLaneBindings): lane `lane`'s binding of the eight. A macro, not
 // a function: the compiler keeps the chain as selects only where it is
@@ -2843,6 +2856,7 @@ ATTENTION_QKV_FORMATS(_kv2_g8, 16, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g12_f32, 24, 2, 256, 32, true, float, true)
+ATTENTION_QKV(attention_nvfp4_qkv_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, uchar, true)
 ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
 ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
@@ -2854,3 +2868,37 @@ ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, f
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV
+// Move accepted draft rows in their packed representation.
+kernel void attention_nvfp4_commit_kv2_vt(
+    device const SplashKvPage *table0 [[buffer(0)]],
+    device const SplashKvPage *table1 [[buffer(1)]],
+    device const SplashKvPage *table2 [[buffer(2)]],
+    device const SplashKvPage *table3 [[buffer(3)]],
+    device const SplashKvPage *table4 [[buffer(4)]],
+    device const SplashKvPage *table5 [[buffer(5)]],
+    device const SplashKvPage *table6 [[buffer(6)]],
+    device const SplashKvPage *table7 [[buffer(7)]],
+    device const uint *paths [[buffer(8)]], constant SplashKvPathCommitParams &params [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]], uint dim [[thread_index_in_threadgroup]]) {
+  uint lane = group.y;
+  device const SplashKvPage *table = SPLASH_LANE_BINDING(lane, table0, table1, table2, table3, table4, table5, table6, table7);
+  SplashKvLayer layer = splash_kv_layer(params.extent_pages, Nvfp4HeadPage::dataBytes, Nvfp4HeadPage::scaleBytes, group.x / 2);
+  uint head = group.x % 2;
+  for (uint depth = 0, path = paths[lane]; path; ++depth, path &= path - 1) {
+    uint row = ctz(path);
+    if (row == depth) continue;
+    uint from = params.committed_tokens[lane] + row, to = params.committed_tokens[lane] + depth;
+    Nvfp4HeadPage src(table[from / SplashKvPageTokens], layer, head), dst(table[to / SplashKvPageTokens], layer, head);
+    uint sourceSlot = from % SplashKvPageTokens, targetSlot = to % SplashKvPageTokens;
+    if (dim < Nvfp4HeadPage::rowBytes) {
+      uint i = sourceSlot * Nvfp4HeadPage::rowBytes + dim, j = targetSlot * Nvfp4HeadPage::rowBytes + dim;
+      dst.keys[j] = src.keys[i];
+      dst.values[j] = src.values[i];
+    }
+    if (dim < Nvfp4HeadPage::rowScales) {
+      uint i = sourceSlot * Nvfp4HeadPage::rowScales + dim, j = targetSlot * Nvfp4HeadPage::rowScales + dim;
+      dst.keyScales[j] = src.keyScales[i];
+      dst.valueScales[j] = src.valueScales[i];
+    }
+  }
+}
